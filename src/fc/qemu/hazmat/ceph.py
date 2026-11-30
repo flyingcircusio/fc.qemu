@@ -227,15 +227,13 @@ class VolumeSpecification(ABC):
     def status(self):
         if self.volume:
             locker = self.volume.lock_status()
-            # Only the owning host, not the whole locker: the client id and
-            # address change on every reconnect.
+            # Never the whole locker: its client id is meaningless, it changes
+            # on every reconnect.
             status: dict[str, Any] = {"present": True, "locker": None}
-            if locker and locker.is_exclusive_lock:
-                # qemu has the image open and is writing it. Its cookie is a
-                # generated handle, so the address is the only meaningful part
-                status["exclusive_lock"] = locker.address
-            elif locker:
+            if locker:
                 status["locker"] = locker.host
+                if locker.is_exclusive_lock:
+                    status["exclusive_lock"] = locker.address
             self.log.info(
                 "rbd-status",
                 volume=self.volume.fullname,

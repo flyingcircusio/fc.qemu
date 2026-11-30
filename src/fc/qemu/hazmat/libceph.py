@@ -19,7 +19,7 @@ from functools import cached_property
 from pathlib import Path
 from typing import Any, ClassVar
 
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, computed_field
 from structlog import BoundLogger
 
 from fc.qemu import util
@@ -72,33 +72,34 @@ class RbdLockInfo(BaseModel):
     id: str
     locker: str
     address: str
+    #: Not part of `rbd lock ls` output. Needs to be supplied from `rbd info` by
+    #: the caller, because what kind of lock this is can only be
+    #: told from the image's feature set.
+    image_features: set[str]
 
+    @computed_field
     @property
     def is_exclusive_lock(self) -> bool:
-        """distinguish `rbd lock` advisory locks from ones set by `exclusive-lock`
+        """Whether this lock is acquired as a blocking rbd `exclusive-lock` instead
+        of the old advisory lock infrastructure.
 
-        rbd exclusive locks automatically set a cookie of the form `auto <handle>`.
-        Every other cookie was handed to `rbd lock add` by a client; we use `Ceph.CEPH_LOCK_HOST`.
-
-        Classifying by the cookie rather than by the image's feature set is
-        relevant for one case: An old fc.qemu predating PL-134255 does not check
-        features and takes an advisory lock unconditionally, so a VM started
-        on such a host after its images were upgraded ends up with our advisory
-        lock on a feature-enabled image - and qemu then cannot acquire the
-        exclusive lock at all.
+        If a leftover old fc.qemu instance, not aware of exclusive-lock, tries
+        to set an advisory lock or calls some (lib)rbd tool on that image, the
+        image lock silently blocks all concurrent clients. We want this information
+        for visibility in status and logs.
         """
-        return self.id.startswith("auto ")
+        return "exclusive-lock" in self.image_features
 
+    @computed_field
     @property
     def host(self) -> str | None:
         """The host that placed this lock, if stored as cookie.
 
-        We lock with `Ceph.CEPH_LOCK_HOST` as the cookie, so for our own locks
-        the cookie is the host. An automatically acquired exclusive lock
-        carries a generated handle instead and says nothing about the host -
-        `address` does.
+        fc.qemu locks with `Ceph.CEPH_LOCK_HOST` as the cookie, so for our own locks the
+        cookie is the host. librbd and the kernel client use a generated
+        `auto <handle>` that says nothing about the host - `address` does.
         """
-        return None if self.is_exclusive_lock else self.id
+        return None if self.id.startswith("auto ") else self.id
 
 
 class Rados:
@@ -400,10 +401,13 @@ class Image:
 
     def list_lockers(self) -> list[RbdLockInfo]:
         assert not self.closed
-        adapter = TypeAdapter(list[RbdLockInfo])
-        return adapter.validate_python(
-            self.ioctx.rados.rbd_("lock", "list", self._name)
-        )
+        # `rbd lock ls` carries no metadata on what kind of lock it reports, so
+        # hand the image's features over to `RbdLockInfo` - it derives the
+        # distinction from those.
+        return [
+            RbdLockInfo(**lockdata, image_features=self.info.features)
+            for lockdata in self.ioctx.rados.rbd_("lock", "list", self._name)
+        ]
 
     def list_snaps(self) -> list[SnapshotInfo]:
         assert not self.closed

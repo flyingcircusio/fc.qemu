@@ -127,9 +127,15 @@ def test_status_distinguishes_our_lock_from_qemus(ceph_with_volumes):
     `vm-lock-status` says who owns the VM; a volume's `exclusive_lock` says
     which host's qemu is writing it right now. Reporting librbd's generated
     cookie in the `locker` field instead is no meaningful information.
+
+    The two are independent, though: a lock placed by a pre-PL-134255 fc.qemu
+    on a volume that has meanwhile been upgraded is *both* the exclusive lock
+    blocking our qemu and a cookie naming the host to take the VM from, so tmp
+    reports both fields.
     """
     ceph = ceph_with_volumes
     ceph.volumes["swap"].rbdimage.lock_exclusive("auto 140019759153120")
+    ceph.volumes["tmp"].rbdimage.lock_exclusive("oldhost")
     get_log()
 
     # Per spec rather than `Ceph.status()`, which also runs `RootSpec`'s
@@ -143,7 +149,7 @@ def test_status_distinguishes_our_lock_from_qemus(ceph_with_volumes):
         get_log()
         == f"""\
 rbd-status exclusive_lock=127.0.0.1:9999 locker=None machine=simplevm present=True subsystem=ceph volume=rbd.hdd/simplevm.swap
-rbd-status locker=None machine=simplevm present=True subsystem=ceph volume=rbd.hdd/simplevm.tmp
+rbd-status exclusive_lock=127.0.0.1:9999 locker=oldhost machine=simplevm present=True subsystem=ceph volume=rbd.hdd/simplevm.tmp
 rbd-status locker={ceph.CEPH_LOCK_HOST} machine=simplevm present=True subsystem=ceph volume=rbd.hdd/simplevm.cidata"""
     )
 
@@ -291,18 +297,19 @@ def test_ceph_stop_leaves_a_foreign_rados_lock_alone(ceph_with_volumes):
 
 
 @pytest.mark.live
-def test_an_exclusive_lock_is_named_auto(ceph_inst):
-    """Pin the cookie format `RbdLockInfo.is_exclusive_lock` distinguishes on.
+def test_an_exclusive_lock_is_discovered_by_features(ceph_inst):
+    """On an image with the `exclusive-lock` feature, writers automatically
+    acquire a lock that is still shown in `rbd lock ls`. But as these provide
+    no ownership information from the fc.qemu orchestration POV, these need to
+    be distinguished from rbd advisory locks.
+    Our live tests usually do *not* cause such a lock, because no actual VM is
+    started and qemu never starts writing. Here we deliberately issue writes on
+    an image via `rbd map`.
 
-    That one `startswith("auto ")` decides whether we report a lock as a host
-    or as the client that is writing. If a ceph upgrade ever changed the
-    format we would silently go back to printing a generated handle in the
-    `locker` field, and no mocked test could notice.
+    This also pins the `auto <handle>` cookie format that `RbdLockInfo.host`
+    distinguishes on. If a ceph upgrade ever changes it, this test will fail.
 
-    The kernel client is a stand-in for qemu's librbd here: both follow the
-    same convention - `auto <watch cookie>` in the kernel, `auto <handle>` in
-    librbd - and the kernel one holds the lock for as long as the image stays
-    mapped, which makes this deterministic.
+    The kernel client is a stand-in for qemu's librbd here, but behaves equivalently.
 
     Deliberately on an image with no VM attached. The exclusive lock is
     cooperative, so writing to a *running* VM's image from here would take the
@@ -325,8 +332,8 @@ def test_an_exclusive_lock_is_named_auto(ceph_inst):
             if locker := volume.lock_status():
                 break
 
-    assert locker.id.startswith("auto "), locker
     assert locker.is_exclusive_lock is True
+    assert locker.id.startswith("auto "), locker
     assert locker.host is None, "a generated handle is not a host"
     assert locker.address
 

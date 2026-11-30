@@ -57,7 +57,7 @@ enable-rbd-feature feature=object-map machine=simplevm subsystem=ceph volume=rbd
 #: the lock, which it does lazily on the guest's first write to that volume.
 #: The test VM is a clone of a base image holding nothing but an empty XFS
 #: partition - no OS, no bootloader - so its guest never writes and never
-#: triggers acquisition. `test_an_exclusive_lock_is_named_auto` and
+#: triggers acquisition. `test_an_exclusive_lock_is_discovered_by_features` and
 #: `test_status_distinguishes_our_lock_from_qemus` cover that instead.
 STATUS_MISSING = """\
 vm-lock-status locker=None machine=simplevm subsystem=ceph

@@ -219,11 +219,13 @@ class ImageMock:
         assert not self.closed
         lock = self.ioctx.rbd_images[self.name]["lock"]
         if lock is None:
-            self.ioctx.rbd_images[self.name]["lock"] = libceph.RbdLockInfo(
-                id=cookie, locker="client.xyz", address="127.0.0.1:9999"
-            )
+            self.ioctx.rbd_images[self.name]["lock"] = {
+                "id": cookie,
+                "locker": "client.xyz",
+                "address": "127.0.0.1:9999",
+            }
             return
-        if lock.id != cookie:
+        if lock["id"] != cookie:
             raise libceph.ImageBusy(errno.EBUSY, "Image is busy")
 
     def list_lockers(self) -> list:
@@ -231,7 +233,9 @@ class ImageMock:
         if self.name not in self.ioctx.rbd_images:
             raise libceph.ImageNotFound(self.name)
         lock = self.ioctx.rbd_images[self.name]["lock"]
-        return [] if lock is None else [lock]
+        if lock is None:
+            return []
+        return [libceph.RbdLockInfo(**lock, image_features=self.info.features)]
 
     def list_snaps(self):
         assert not self.closed
@@ -258,7 +262,7 @@ class ImageMock:
         # `libceph.Image.unlock` looks the cookie up in `rbd lock list` first
         # and refuses if it isn't there, rather than asking rbd to remove a
         # lock that doesn't exist.
-        if lock is None or lock.id != cookie:
+        if lock is None or lock["id"] != cookie:
             raise libceph.ImageBusy(errno.EBUSY, "Lock cookie not found")
         self.ioctx.rbd_images[self.name]["lock"] = None
 
