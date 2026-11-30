@@ -6,6 +6,7 @@ from fc.qemu.hazmat.qemu import (
     Qemu,
     get_running_qemu_processes,
     is_qemu_proc,
+    is_supervisor_cmdline,
 )
 
 
@@ -223,3 +224,50 @@ def test_is_qemu_proc():
         ["somecmdline"],
         "/nix/store/asdf-qemu-10.2.2/bin/.qemu-system-x86_64-wrapped",
     )
+
+
+def test_is_supervisor_cmdline():
+    """Both spellings of the script, because missing one has consequences.
+
+    `Qemu.destroy(kill_supervisor=True)` silently skips a supervisor it does
+    not recognise, which then restarts the VM it was asked to kill via
+    `fc-qemu ensure`.
+    """
+    # Production: the nix package wraps its console scripts.
+    assert is_supervisor_cmdline(
+        [
+            "/nix/store/60m4rxhg2fldqaak400c0lry96ijrzqn-python3-3.13.13/bin/python3.13",
+            "/nix/store/kxr6dfmbzbnyi8vyxm1g5m33j51c4fbc-python3.13-fc.qemu-1.8dev/bin/.supervised-qemu-wrapped",
+            "qemu-system-x86_64 -nodefaults ...",
+            "simplevm",
+            "/var/log/vm/simplevm.supervisor.log",
+        ]
+    )
+    # Running the tests through uv from a `.venv`, where the console script is
+    # unwrapped.
+    assert is_supervisor_cmdline(
+        [
+            "/home/developer/fc.qemu/.venv/bin/python",
+            "/home/developer/fc.qemu/.venv/bin/supervised-qemu",
+            "qemu-system-x86_64 -nodefaults ...",
+            "simplevm",
+            "/var/log/vm/simplevm.supervisor.log",
+        ]
+    )
+
+    # Whatever else a VM process may hang off, including the `fc-qemu ensure`
+    # that a supervisor spawns.
+    assert not is_supervisor_cmdline(
+        [
+            "/home/developer/fc.qemu/.venv/bin/python",
+            "/home/developer/fc.qemu/.venv/bin/fc-qemu",
+            "-v",
+            "ensure",
+            "simplevm",
+        ]
+    )
+    assert not is_supervisor_cmdline(
+        ["/run/current-system/systemd/lib/systemd/systemd"]
+    )
+    assert not is_supervisor_cmdline([])
+    assert not is_supervisor_cmdline(None)

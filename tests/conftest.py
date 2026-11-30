@@ -30,6 +30,7 @@ from fc.qemu.hazmat.ceph import (
     VolumeSpecification,
 )
 from fc.qemu.hazmat.iproute2 import TunTap
+from fc.qemu.hazmat.qemu import is_supervisor_cmdline
 from fc.qemu.sysconfig import sysconfig
 from fc.qemu.timeout import TimeOut
 from fc.qemu.util import GiB, cmd
@@ -803,7 +804,7 @@ def named_vm(name, request, clean_environment, monkeypatch, tmpdir):
     def cleanup():
         if p := vm.qemu.proc():
             parent = p.parent()
-            if parent and "supervised-qemu-wrapped" in parent.cmdline()[1]:
+            if parent and is_supervisor_cmdline(parent.cmdline()):
                 parent.terminate()
             p.terminate()
 
@@ -893,8 +894,17 @@ def no_leftover_fc_qemu(request, kill_vms):
     yield
     if not is_live:
         return
-    # Supervisors spawn `fc-qemu ensure` in the background, so give whatever
-    # is still running a moment to finish on its own before calling it a leak.
+    # Retire the supervisor first: once its qemu is gone it keeps re-running
+    # `fc-qemu ensure` every 5 seconds for a minute (`hazmat/supervise.py`), so
+    # its restart loop would look like a leak for the whole window below.
+    # `named_vm`'s cleanup cannot do that for us - it reaches the supervisor
+    # through `Qemu.proc().parent()`, which is already gone in exactly the
+    # situation that starts the restart loop. This runs before `kill_vms`'
+    # teardown, which repeats it.
+    assert_call(["pkill", "-A", "-f", "supervised-qemu"], exit_codes=[0, 1])
+    # An `fc-qemu ensure` that is already running outlives the supervisor that
+    # spawned it, so still give whatever is left a moment to finish on its own
+    # before calling it a leak.
     timeout = TimeOut(10, interval=0.5, raise_on_timeout=False)
     while timeout.tick():
         if not (leftover := running_fc_qemu_processes()):

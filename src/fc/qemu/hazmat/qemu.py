@@ -186,6 +186,25 @@ def is_qemu_proc(
     return False
 
 
+def is_supervisor_cmdline(cmdline: list[str] | None) -> bool:
+    """Whether this is the `supervised-qemu` parent of a VM process."""
+    if not cmdline or len(cmdline) < 2:
+        # Kernel processes have no cmdline at all, and `supervised-qemu` is
+        # always `<python> <script> ...`.
+        return False
+
+    script = Path(cmdline[1]).name
+    if script == ".supervised-qemu-wrapped":
+        # Production: the nix package wraps its console scripts.
+        return True
+    if script == "supervised-qemu":
+        # Only relevant when running the tests through uv from a `.venv`,
+        # where the console script is unwrapped.
+        return True
+
+    return False
+
+
 def get_running_qemu_processes() -> list[psutil.Process]:
     """Functional requirement: detect still running VM processes to have a
     safe-guard for entering maintenance only without running VMs.
@@ -748,7 +767,7 @@ class Qemu(object):
         # Kill that one first so we avoid immediate restarts.
         if kill_supervisor:
             parent = p.parent()
-            if parent and "supervised-qemu-wrapped" in parent.cmdline()[1]:
+            if parent and is_supervisor_cmdline(parent.cmdline()):
                 # Do not raise on timeout so we get a chance to actually kill
                 # the VM even if killing the supervisor fails.
                 timeout = TimeOut(100, interval=2, raise_on_timeout=False)
