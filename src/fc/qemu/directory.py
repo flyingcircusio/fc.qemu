@@ -21,7 +21,7 @@ def load_default_enc_json() -> EncDict:
 
 def connect(
     enc: EncDict | None = None,
-    ring: Literal["max", 0, 1] = 1,
+    ring: Literal["max", 0, 1] = "max",
 ) -> xmlrpc.client.ServerProxy:
     """Returns XML-RPC directory connection.
 
