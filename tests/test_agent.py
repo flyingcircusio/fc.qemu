@@ -1,5 +1,7 @@
+import fcntl
 import os
 import shutil
+import threading
 from pathlib import Path
 from unittest.mock import MagicMock, Mock, call
 
@@ -9,7 +11,11 @@ import pytest
 from pytest_patterns.plugin import PatternsLib
 
 import fc.qemu.util as util
-from fc.qemu.agent import Agent, HostSupportedVMFeatureFlags
+from fc.qemu.agent import (
+    Agent,
+    HostFeatureFlagCache,
+    HostSupportedVMFeatureFlags,
+)
 from fc.qemu.exc import EnvironmentChanged, VMStateInconsistent
 from fc.qemu.hazmat.ceph import Ceph
 from fc.qemu.hazmat.qemu import (
@@ -17,6 +23,7 @@ from fc.qemu.hazmat.qemu import (
     detect_current_machine_type,
     get_running_qemu_processes,
 )
+from fc.qemu.logging import NULL_LOGGER
 from tests.conftest import get_log
 
 
@@ -344,15 +351,11 @@ supported-cpu-model architecture=... description=... id=...
     assert full == get_log()
 
 
-def host_flag_cache() -> Path:
-    # `Agent.prefix` points at the synthetic root during tests.
-    return HostSupportedVMFeatureFlags.cache_path(Agent.prefix)
-
-
 def test_host_reports_supported_vm_feature_flags_on_cold_cache(
     directory_mock, patterns: PatternsLib
 ):
-    assert not host_flag_cache().exists()
+    cache = HostFeatureFlagCache(Agent.prefix)
+    assert not cache.path.exists()
 
     Agent.report_supported_vm_feature_flags()
 
@@ -360,10 +363,14 @@ def test_host_reports_supported_vm_feature_flags_on_cold_cache(
         call(["lockv2"])
     ]
     # The successful report is cached for the next run.
-    assert host_flag_cache().read_text() == '["lockv2"]'
+    assert cache.path.read_text() == '["lockv2"]'
 
     patterns.feature_flags.continuous("""
+acquire-feature-flag-cache-lock path=...run/qemu.host.flags result=locked
+release-feature-flag-cache-lock path=...run/qemu.host.flags result=released
 supported-vm-feature-flags flags=['lockv2']
+acquire-feature-flag-cache-lock path=...run/qemu.host.flags result=locked
+release-feature-flag-cache-lock path=...run/qemu.host.flags result=released
 """)
     assert patterns.feature_flags == get_log()
 
@@ -371,30 +378,79 @@ supported-vm-feature-flags flags=['lockv2']
 def test_host_reports_supported_vm_feature_flags_on_cache_mismatch(
     directory_mock, patterns: PatternsLib
 ):
-    host_flag_cache().write_text('["somethingelse"]')
+    cache = HostFeatureFlagCache(Agent.prefix)
+    cache.path.write_text('["somethingelse"]')
 
     Agent.report_supported_vm_feature_flags()
 
     assert directory_mock.report_supported_vm_feature_flags.call_args_list == [
         call(["lockv2"])
     ]
-    assert host_flag_cache().read_text() == '["lockv2"]'
+    assert cache.path.read_text() == '["lockv2"]'
 
     patterns.feature_flags.continuous("""
+acquire-feature-flag-cache-lock path=...run/qemu.host.flags result=locked
+release-feature-flag-cache-lock path=...run/qemu.host.flags result=released
 supported-vm-feature-flags flags=['lockv2']
+acquire-feature-flag-cache-lock path=...run/qemu.host.flags result=locked
+release-feature-flag-cache-lock path=...run/qemu.host.flags result=released
 """)
     assert patterns.feature_flags == get_log()
 
 
 def test_host_does_not_report_supported_vm_feature_flags_on_cache_match(
-    directory_mock,
+    directory_mock, patterns: PatternsLib
 ):
-    HostSupportedVMFeatureFlags(
-        Agent.SUPPORTED_VM_FEATURE_FLAGS
-    ).save_to_host_cache(Agent.prefix)
+    # initial cache seed, drop logs
+    seed_cache = HostFeatureFlagCache(Agent.prefix)
+    seed_cache.save(
+        HostSupportedVMFeatureFlags(Agent.SUPPORTED_VM_FEATURE_FLAGS)
+    )
+    get_log()
 
     Agent.report_supported_vm_feature_flags()
 
     # No RPC at all, not just no flag report.
     assert not directory_mock.method_calls
-    assert get_log() == ""
+    patterns.just_cache_access.continuous("""
+acquire-feature-flag-cache-lock path=...run/qemu.host.flags result=locked
+release-feature-flag-cache-lock path=...run/qemu.host.flags result=released
+""")
+    assert patterns.just_cache_access == get_log()
+
+
+def test_host_feature_flag_cache_serialises_concurrent_access():
+    """The cache file is used as a lock for itself to prevent concurrent I/O."""
+    cache = HostFeatureFlagCache(Agent.prefix, NULL_LOGGER)
+    cache.path.write_text('["lockv2"]')
+
+    started = threading.Event()
+    finished = threading.Event()
+    loaded: list[HostSupportedVMFeatureFlags | None] = []
+
+    def load():
+        started.set()
+        loaded.append(cache.load())
+        finished.set()
+
+    # Hold the lock from the outside, standing in for a concurrent accessor.
+    blocker_fd = os.open(cache.path, os.O_RDONLY)
+    fcntl.flock(blocker_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    loader = threading.Thread(target=load)
+    try:
+        loader.start()
+        # Separate events for "running" and "done" so that a slow thread
+        # start cannot be mistaken for the thread blocking on the lock.
+        assert started.wait(5), "loader thread did not start"
+        assert not finished.wait(0.3), "load() did not wait for the lock"
+        assert loaded == []
+    finally:
+        # cleanup to not interfere with other tests
+        fcntl.flock(blocker_fd, fcntl.LOCK_UN)
+        os.close(blocker_fd)
+        loader.join(5)
+
+    assert not loader.is_alive()
+    assert loaded == [
+        HostSupportedVMFeatureFlags(Agent.SUPPORTED_VM_FEATURE_FLAGS)
+    ]
