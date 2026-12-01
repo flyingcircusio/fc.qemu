@@ -176,10 +176,10 @@ def main():
     p.set_defaults(func="outmigrate")
 
     p = sub.add_parser(
-        "report-supported-cpu-models",
-        help="Report the list of supported CPU models to the directory.",
+        "report-host-to-directory",
+        help="Report the list of supported CPU models and VM feature flags to the directory.",
     )
-    p.set_defaults(func="report_supported_cpu_models")
+    p.set_defaults(func="report_host_to_directory")
 
     p = sub.add_parser(
         "shutdown-all", help="Cleanly shut down all VMS running on this host."

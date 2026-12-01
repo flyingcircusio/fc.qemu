@@ -21,8 +21,8 @@ from typing import (
     Any,
     ClassVar,
     Concatenate,
+    Generator,
     ParamSpec,
-    Self,
     TypeVar,
     cast,
 )
@@ -378,25 +378,65 @@ class HostSupportedVMFeatureFlags(RootModel[frozenset[VMFeatureFlags]]):
     so we only need to call the directory on changes.
     """
 
-    CACHE_FILE: ClassVar[Path] = Path("run/qemu.host.flags")
-
     def as_strings(self) -> list[str]:
         # xmlrpc cannot marshal sets or str subclasses (i.e. StrEnum members).
         return sorted(str(flag) for flag in self.root)
 
-    @classmethod
-    def cache_path(cls, prefix: Path) -> Path:
-        return prefix / cls.CACHE_FILE
 
-    @classmethod
-    def from_host_cache(cls, prefix: Path) -> Self | None:
+class HostFeatureFlagCache:
+    """Serialise concurrent access to cached VM Feature Flags of this host.
+
+    Reporting HostSupportedVMFeatureFlags to the directory is in the per-vm
+    call path and also called separately in addition – hence concurrent.
+    We use the file itself as lock object and keep the lock phases short. A
+    caller receiving stale outdated cache data or corrupted invalid cache data
+    (non-atomic write) is fine, because this at most causes an additional report
+    to the directory. These reports are idempotent.
+    """
+
+    CACHE_FILE: ClassVar[Path] = Path("run/qemu.host.flags")
+
+    def __init__(self, prefix: Path, log: BoundLogger = log) -> None:
+        self.path = prefix / self.CACHE_FILE
+        self.log = log
+
+    @contextlib.contextmanager
+    def _locked(self) -> Generator[None]:
+        self.path.touch()
+        lock_fd = os.open(self.path, os.O_RDONLY)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        self.log.debug(
+            "acquire-feature-flag-cache-lock",
+            path=str(self.path),
+            result="locked",
+        )
         try:
-            return cls.model_validate_json(cls.cache_path(prefix).read_text())
-        except (FileNotFoundError, ValidationError):
+            yield
+        finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
+            self.log.debug(
+                "release-feature-flag-cache-lock",
+                path=str(self.path),
+                result="released",
+            )
+
+    def load(self) -> HostSupportedVMFeatureFlags | None:
+        try:
+            with self._locked():
+                cache_raw = self.path.read_text()
+        except (
+            FileNotFoundError
+        ):  # covers also the FileNotFoundErrors from the lock implementation
+            return None
+        try:
+            return HostSupportedVMFeatureFlags.model_validate_json(cache_raw)
+        except ValidationError:
             return None
 
-    def save_to_host_cache(self, prefix: Path) -> None:
-        self.cache_path(prefix).write_text(self.model_dump_json())
+    def save(self, flags: HostSupportedVMFeatureFlags) -> None:
+        with self._locked():
+            self.path.write_text(flags.model_dump_json())
 
 
 class Agent:
@@ -561,16 +601,19 @@ class Agent:
     def report_supported_vm_feature_flags(cls):
         """Reports the list of flag *this current* fc.qemu instance supports
         to directory.
+
         Only actually calls out to the directory on flag changes, as reported
-        flags from the previous invocation are cached locally."""
+        flags from the previous invocation are cached locally.
+        """
         supported = HostSupportedVMFeatureFlags(cls.SUPPORTED_VM_FEATURE_FLAGS)
-        if supported == HostSupportedVMFeatureFlags.from_host_cache(cls.prefix):
+        cache = HostFeatureFlagCache(cls.prefix)
+        if supported == cache.load():
             return
         d = directory.connect()
         flags = supported.as_strings()
         log.info("supported-vm-feature-flags", flags=flags)
         d.report_supported_vm_feature_flags(flags)
-        supported.save_to_host_cache(cls.prefix)
+        cache.save(supported)
 
     def report_vm_feature_flags(self) -> None:
         d: ServerProxy = directory.connect()
@@ -586,6 +629,14 @@ class Agent:
         ]
         log.info("vm-feature-flags", vm=self.name, flags=flags)
         d.report_vm_feature_flags(self.name, flags)
+
+    @classmethod
+    def report_host_to_directory(cls):
+        """Host properties that need to be reported to the directory irrespective
+        of any running VMs, and thus cannot rely on the `ensure` call path.
+        """
+        cls.report_supported_vm_feature_flags()
+        cls.report_supported_cpu_models()
 
     @classmethod
     def ls(cls):

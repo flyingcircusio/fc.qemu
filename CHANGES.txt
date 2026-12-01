@@ -4,6 +4,14 @@ Release notes
 1.8 (unreleased)
 ----------------
 
+- `fc-qemu report-supported-cpu-models` -> `fc-qemu report-host-to-directory`
+
+  The subcommand shall be called by the KVM host irrespectively of any running VMs. Additionally
+  to the cpu models, the VM feature flags supported by the host are reported as well.
+  This closes a gap in the upgrade process where upgraded hosts may never report their supported
+  feature flags.
+  The feature flag host cache is now locked against concurrent access.
+
 - introduce *VM feature flags* for directory VM placement (PL-135840)
 
   Report feature flags that are supported by certain fc.qemu VM hosts and required by certain VMs

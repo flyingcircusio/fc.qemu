@@ -55,8 +55,8 @@ in
 
   systemd.services.fc-qemu-scrub.wantedBy = lib.mkForce [ ];
   systemd.timers.fc-qemu-scrub.enable = false;
-  systemd.services.fc-qemu-report-cpus.enable = false;
-  systemd.services.fc-qemu-report-cpus.wantedBy = lib.mkForce [ ];
+  systemd.services.fc-qemu-report-host-to-directory.enable = false;
+  systemd.services.fc-qemu-report-host-to-directory.wantedBy = lib.mkForce [ ];
 
   environment.etc."kvm/kvm-ifup" = {
     text = lib.mkForce ''
