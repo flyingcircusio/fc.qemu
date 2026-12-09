@@ -257,13 +257,13 @@ class ImageMock:
     def remove_snap(self, snapname):
         self.ioctx._rbd_remove_snap(self.name, snapname)
 
-    def unlock(self, cookie):
+    def unlock(self, cookie, force_unlock=False):
         assert not self.closed
         lock = self.ioctx.rbd_images[self.name]["lock"]
         # `libceph.Image.unlock` looks the cookie up in `rbd lock list` first
         # and refuses if it isn't there, rather than asking rbd to remove a
         # lock that doesn't exist.
-        if lock is None or lock["id"] != cookie:
+        if lock is None or not (force_unlock or lock["id"] == cookie):
             raise libceph.ImageBusy(errno.EBUSY, "Lock cookie not found")
         self.ioctx.rbd_images[self.name]["lock"] = None
 
@@ -496,7 +496,6 @@ def ceph_live_setup():
     call("rbd unmap /dev/rbd0")
     call("rbd snap create rbd.hdd/fc-21.05-dev@v1")
     call("rbd snap protect rbd.hdd/fc-21.05-dev@v1")
-    call("rbd create -s 1M rbd/.maintenance")
 
 
 ########################################################
@@ -645,7 +644,10 @@ def print2(*args, **kw):
 
 
 @pytest.fixture(autouse=True)
-def clean_rbd_pools(request, kill_vms, ceph_mock):
+def clean_rbd_pools(request, kill_vms, ceph_mock, reset_structlog):
+    # explicit dependency ordering: `util.test_log_start` and related properties
+    # are set in `reset_structlog`, so that needs to run first.
+    # Needed because `libceph` calls go via `util.cmd` and that issues logs.
     is_live = request.node.get_closest_marker("live")
     if not is_live:
         return
@@ -753,9 +755,13 @@ def clean_rbd_pools(request, kill_vms, ceph_mock):
     # Unmap all mapped devices
     for rbd_dev in Path("/dev/").glob("rbd?"):
         subprocess.run(["rbd", "unmap", str(rbd_dev)])
-    subprocess.check_call(
-        ["rbd-locktool", "-vvvv", "-u", "-f", "rbd/.maintenance"],
-    )
+
+    try:
+        maintenance_image = Agent._get_maintenance_volume()
+        maintenance_image.unlock("host1", force_unlock=True)
+    except (libceph.ImageNotFound, libceph.ImageBusy):
+        # Neither a missing volume nor an unlocked one needs cleaning up.
+        pass
 
     # Drop the per-VM rados lock sidecar objects. A leftover object is
     # harmless - `VMLockManager._ensure_lock_object` is idempotent - but a lock
