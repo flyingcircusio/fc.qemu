@@ -4,6 +4,15 @@ Release notes
 1.8 (unreleased)
 ----------------
 
+- maintenance locking: drop deprecated `rbd-locktool` in favour of the `libceph` abstractions (PL-134255)
+
+  We deprecate our `rbd-locktool` as part of the VM locking changes. The host maintenance
+  locking integration continues to use rbd advisory locks for now, but the code
+  now utilises the existing `libceph` image locking abstractions.
+  To be able to represent the previous logic though these abstractions, `util.cmd`
+  now supports command timeouts. libceph operations can configure these via
+  a mutable `libceph.Rados.call_timeout` instance attribute.
+
 - `fc-qemu report-supported-cpu-models` -> `fc-qemu report-host-to-directory`
 
   The subcommand shall be called by the KVM host irrespectively of any running VMs. Additionally

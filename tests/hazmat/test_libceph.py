@@ -10,6 +10,7 @@ from fc.qemu.hazmat.libceph import (
     Image,
     ImageBusy,
     ImageNotFound,
+    Rados,
     RbdLockInfo,
 )
 
@@ -280,3 +281,46 @@ def test_ensure_object_map_skips_a_valid_map(monkeypatch):
 
     assert img.ensure_object_map() is False
     assert not runner.called
+
+
+def recording_cmd(monkeypatch) -> list[float | None]:
+    """Capture the `timeout` that each `util.cmd` call is given."""
+    timeouts: list[float | None] = []
+
+    def fake_cmd(cmdline, log, **kw):
+        timeouts.append(kw.get("timeout"))
+        return "{}"
+
+    monkeypatch.setattr(util, "cmd", fake_cmd)
+    return timeouts
+
+
+def test_rados_forwards_call_timeout(monkeypatch):
+    timeouts = recording_cmd(monkeypatch)
+    rados = Rados("/etc/ceph/ceph.conf", "client.admin", Mock())
+    rados.call_timeout = 0.5
+
+    rados.rbd_("info", "rbd/test")
+    rados.ceph_("osd", "lspools")
+    rados.rados_("-p", "rbd", "ls")
+
+    assert timeouts == [0.5, 0.5, 0.5]
+
+
+def test_rados_call_timeout_is_read_at_call_time(monkeypatch):
+    """`call_timeout` is meant to be adjustable over a handle's lifetime.
+
+    Callers that are about to do something which may block on a busy cluster
+    tighten it for their next calls instead of threading a `timeout` argument
+    through every layer down to `util.cmd`.
+    """
+    timeouts = recording_cmd(monkeypatch)
+    rados = Rados("/etc/ceph/ceph.conf", "client.admin", Mock())
+
+    rados.rbd_("info", "rbd/test")
+    rados.call_timeout = 1.5
+    rados.rbd_("info", "rbd/test")
+    rados.call_timeout = None
+    rados.rbd_("info", "rbd/test")
+
+    assert timeouts == [None, 1.5, None]

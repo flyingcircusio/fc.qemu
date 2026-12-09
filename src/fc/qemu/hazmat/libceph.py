@@ -105,7 +105,19 @@ class RbdLockInfo(BaseModel):
 class Rados:
     POOLS_CACHE: ClassVar[list[str]] = []  # global cache
 
-    def __init__(self, conffile: str, name: str, log: BoundLogger):
+    # Optional timeout specification (in seconds) for command calls (ceph, rbd, rados) issued
+    # through this handle. -> subprocess.TimeoutExpired
+    # Callers may modify this mutable attribute to prevent blocking on a busy cluster.
+    #: Handles reached through `Ceph.rados` are shared, so a caller that
+    #: tightens one of those is responsible for restoring the previous value.
+    call_timeout: float | None = None
+
+    def __init__(
+        self,
+        conffile: str,
+        name: str,
+        log: BoundLogger,
+    ):
         self.conffile = conffile
         self.name = name
         self.log = log.bind(subsystem="libceph")
@@ -123,6 +135,7 @@ class Rados:
             f"ceph -c {self.conffile} --name {self.name} {format_arg} {shargs}",
             log=self.log,
             log_error_verbose=False,
+            timeout=self.call_timeout,
         )
         if use_json:
             result = json.loads(result)
@@ -135,6 +148,7 @@ class Rados:
             f"rbd -c {self.conffile} --name {self.name} {format_arg} {shargs}",
             log=self.log,
             log_error_verbose=False,
+            timeout=self.call_timeout,
         )
         if use_json:
             result = json.loads(result)
@@ -147,6 +161,7 @@ class Rados:
             f"rados -c {self.conffile} --name {self.name} {format_arg} {shargs}",
             log=self.log,
             log_error_verbose=False,
+            timeout=self.call_timeout,
         )
         if use_json:
             result = json.loads(result)
@@ -428,17 +443,22 @@ class Image:
             "snap", "rm", f"{self._name}@{snapname}", use_json=False
         )
 
-    def unlock(self, cookie: str):
+    def unlock(self, cookie: str, force_unlock: bool = False):
         assert not self.closed
         # This is a tiny bit fishy - because we can't really know whether this
         # was our lock the whole "locker" handling is ... weird.
-        for lock in self.ioctx.rados.rbd_("lock", "list", self._name):
-            if lock["id"] == cookie:
+        lockers = self.ioctx.rados.rbd_("lock", "list", self._name)
+        if len(lockers) > 1:
+            raise NotImplementedError(
+                "I'm not prepared for shared locks: " + repr(lockers)
+            )
+        for lock in lockers:
+            if force_unlock or lock["id"] == cookie:
                 break
         else:
             raise ImageBusy(errno.EBUSY, "Lock cookie not found")
         self.ioctx.rados.rbd_(
-            "lock", "rm", self._name, cookie, lock["locker"], use_json=False
+            "lock", "rm", self._name, lock["id"], lock["locker"], use_json=False
         )
 
     def map(self):

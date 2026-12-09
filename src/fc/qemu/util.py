@@ -6,6 +6,7 @@ import filecmp
 import json
 import os
 import os.path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -116,6 +117,7 @@ class CmdOptions(TypedDict, total=False):
     encoding: str
     errors: UnicodeErrorStrategy
     log_error_verbose: bool
+    timeout: float | None
 
 
 def cmd(
@@ -124,39 +126,73 @@ def cmd(
     encoding: str = "ascii",
     errors: UnicodeErrorStrategy = "replace",
     log_error_verbose: bool = True,
+    timeout: float | None = None,
 ) -> str:
-    """Execute cmdline with stdin closed to avoid questions on terminal"""
-    # XXX need to implement the timeout ... this likely requires switching to
-    # using asyncio with something like this: https://stackoverflow.com/a/34114767
+    """Execute cmdline with stdin closed to avoid questions on terminal
+
+    If `timeout` (seconds) is given, the command is killed after that many seconds and
+    `subprocess.TimeoutExpired` is raised.
+    """
     prefix = cmdline.split()[0]
     args = " ".join(cmdline.split()[1:])
     log.debug(prefix, args=args)
+
+    def log_output_lines(output: str) -> None:
+        for line in output.splitlines(keepends=True):
+            log.debug(os.path.basename(prefix), output_line=line)
+
     # unique tracer to allow the logger to only show output_line and output once
     with open("/dev/null") as null:
         proc = subprocess.Popen(
             cmdline,
-            shell=True,
             stdin=null,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             encoding=encoding,
             errors=errors,
+            shell=True,
+            # invoking via shell => the process to kill on timeout is not
+            # necessarily `proc` itself: give the whole invocation its
+            # own process group so we can take all of it down at once.
+            start_new_session=True,
         )
-        # This allows for more interactive logging and capturing
-        # stdout in unit tests even if we get stuck.
-        assert proc.stdout is not None
-        stdout = ""
-        while True:
-            line = proc.stdout.readline()
-            if line:
-                # This ensures we get partial output in case of test failures
-                log.debug(
-                    os.path.basename(prefix),
-                    output_line=line,
-                )
-                stdout += line
-            else:
-                break
+        if timeout is not None:
+            # There are alternative approaches of implementing the timeout, e.g.
+            # using asyncio or threading.Timer and killing the subprocess group:
+            # https://stackoverflow.com/a/34114767
+            # The implementation below trades lower complexity for the price of
+            # not having interactive log capturing. We can only bound the read
+            # by handing it to `Popen.communicate`, which returns all output at once.
+            try:
+                stdout, _ = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                # The processes are gone but still need to be reaped and their
+                # output drained. Killing the whole group above is what makes
+                # this terminate: any surviving child would keep the stdout
+                # pipe open and we would block here until it exits by itself.
+                stdout, _ = proc.communicate()
+                log_output_lines(stdout)
+                log.debug(prefix, result="timeout")
+                raise subprocess.TimeoutExpired(cmdline, timeout, output=stdout)
+            log_output_lines(stdout)
+        else:
+            # This allows for more interactive logging and capturing
+            # stdout in unit tests even if we get stuck.
+            assert proc.stdout is not None
+            stdout = ""
+            while True:
+                line = proc.stdout.readline()
+                if line:
+                    # This ensures we get partial output in case of test
+                    # failures
+                    log.debug(
+                        os.path.basename(prefix),
+                        output_line=line,
+                    )
+                    stdout += line
+                else:
+                    break
     returncode = proc.wait()
     # Keep this here for compatibility with tests
     output = stdout.strip()

@@ -46,6 +46,7 @@ from .exc import (
     VMConfigNotFound,
     VMStateInconsistent,
 )
+from .hazmat import libceph
 from .hazmat.ceph import Ceph
 from .hazmat.cpuscan import scan_cpus
 from .hazmat.network import Network
@@ -82,8 +83,12 @@ EXECUTABLE = sys.argv[0]  # make mockable
 
 MAINTENANCE_TEMPFAIL = 75  # Retry shortly
 MAINTENANCE_POSTPONE = 69  # Retry when the directory schedules a new window
-MAINTENANCE_VOLUME = "rbd/.fc-qemu.maintenance"
+MAINTENANCE_POOL = "rbd"
+MAINTENANCE_VOLUME = ".fc-qemu.maintenance"
 LOCKTOOL_TIMEOUT_SECS = 30
+#: Reporting who holds the maintenance lock only ever happens when we suspect
+# the cluster to be stuck already. Shorter timeouts prevent unnecessary wait.
+LOCK_INFO_TIMEOUT_SECS = 5
 UNLOCK_MAX_RETRIES = 5
 
 
@@ -682,27 +687,48 @@ class Agent:
         return 1
 
     @classmethod
-    def _ensure_maintenance_volume(cls):
+    def _maintenance_ioctx(
+        cls, call_timeout: float = LOCKTOOL_TIMEOUT_SECS
+    ) -> libceph.Ioctx:
+        # To keep the maintenance methods available as classmethods, we bootstrap
+        # our own Ceph access here.
+        # This is a bit ugly, but we intend to get rid of rbd maintenance locking
+        # anyways.
+        #
+        # Taking the lock can block indefinitely on a busy or degraded cluster
+        # while we hold the global agent lock, so bound every command executed
+        # through this handle.
+        rados = Ceph.get_rados()
+        rados.call_timeout = call_timeout
+        return rados.open_ioctx(MAINTENANCE_POOL)
+
+    @classmethod
+    def _get_maintenance_volume(
+        cls, call_timeout: float = LOCKTOOL_TIMEOUT_SECS
+    ) -> libceph.Image:
+        return libceph.Image(
+            cls._maintenance_ioctx(call_timeout), MAINTENANCE_VOLUME
+        )
+
+    @classmethod
+    def _ensure_maintenance_volume(cls) -> libceph.Image:
         try:
             log.debug("ensure-maintenance-volume")
-            subprocess.run(
-                ["rbd-locktool", "-q", "-i", MAINTENANCE_VOLUME],
-                check=True,
-                timeout=LOCKTOOL_TIMEOUT_SECS,
-            )
-        except subprocess.CalledProcessError:
+            maintenance_image = cls._get_maintenance_volume()
+        except libceph.ImageNotFound:
             log.debug("creating maintenance volume")
-            subprocess.run(
-                ["rbd", "create", "--size", "1", MAINTENANCE_VOLUME],
-                check=False,
-            )
+            ioctx = cls._maintenance_ioctx()
+            libceph.RBD().create(ioctx, MAINTENANCE_VOLUME, 1 * MiB)
+            maintenance_image = libceph.Image(ioctx, MAINTENANCE_VOLUME)
+        return maintenance_image
 
     @classmethod
     def _get_maintenance_lock_info(cls):
         try:
-            return subprocess.check_output(
-                ["rbd-locktool", "-i", MAINTENANCE_VOLUME]
-            ).decode("utf-8", errors="replace")
+            maintenance_image = cls._get_maintenance_volume(
+                call_timeout=LOCK_INFO_TIMEOUT_SECS
+            )
+            return str(maintenance_image.list_lockers())
         except Exception as e:
             return f"<unknown due to error: {e}>"
 
@@ -714,16 +740,13 @@ class Agent:
         """
         log.debug("enter-maintenance")
         try:
-            cls._ensure_maintenance_volume()
             log.debug("acquire-maintenance-lock")
-            subprocess.run(
-                ["rbd-locktool", "-l", MAINTENANCE_VOLUME],
-                check=True,
-                timeout=LOCKTOOL_TIMEOUT_SECS,
-            )
+            maintenance_image = cls._ensure_maintenance_volume()
+            maintenance_image.lock_exclusive(socket.gethostname())
         # locking can block on a busy cluster, causing the whole agent (and all
         # other agent operations waiting for the global agent lock) to be
-        # stuck
+        # stuck. `_maintenance_ioctx` enforces command timeout bounds, that
+        # surface here.
         except subprocess.TimeoutExpired:
             # We cannot know whether the lock has succeeded despite the
             # timeout, so attempt an unlock again.
@@ -735,7 +758,10 @@ class Agent:
             cls.maintenance_leave()
             sys.exit(MAINTENANCE_TEMPFAIL)
         # already locked by someone else
-        except subprocess.CalledProcessError:
+        except (
+            libceph.ImageBusy,  # lock contention
+            subprocess.CalledProcessError,  # something else in the volume handling
+        ):
             log.debug(
                 "acquire-maintenance-lock",
                 result="already locked",
@@ -792,13 +818,14 @@ class Agent:
         last_exc = None
         for _ in range(UNLOCK_MAX_RETRIES):
             try:
-                cls._ensure_maintenance_volume()
                 log.debug("release-maintenance-lock")
-                subprocess.run(
-                    ["rbd-locktool", "-q", "-u", MAINTENANCE_VOLUME],
-                    check=True,
-                    timeout=LOCKTOOL_TIMEOUT_SECS,
-                )
+                maintenance_image = cls._ensure_maintenance_volume()
+                maintenance_image.unlock(socket.gethostname())
+            except (
+                libceph.ImageNotFound,
+                libceph.ImageBusy,  # also issued when we hold no lock
+            ):
+                log.debug("release-maintenance-lock", result="not locked by us")
             except subprocess.TimeoutExpired as e:
                 print(f"WARNING: Maintenance leave timed out at {e.cmd}.")
                 last_exc = e

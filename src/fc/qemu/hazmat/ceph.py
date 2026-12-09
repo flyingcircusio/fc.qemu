@@ -841,6 +841,19 @@ class Ceph:
 
     rados: libceph.Rados | None = None
 
+    @staticmethod
+    def get_rados() -> libceph.Rados:
+        """Helper method for stateless external consumers that need to do libceph calls.
+
+        This is mostly an ugly helper for the maintenance classmethods in Agent
+        and shall be removed once we transition away from RBD locks for maintenance.
+        """
+        return libceph.Rados(
+            sysconfig.ceph["CEPH_CONF"],
+            "client." + sysconfig.ceph["CEPH_CLIENT"],
+            log,
+        )
+
     def __init__(self, cfg: EncParametersDict, enc: EncDict) -> None:
         # Update configuration values from system or test config.
         self.__dict__.update(sysconfig.ceph)
