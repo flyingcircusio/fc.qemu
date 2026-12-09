@@ -7,7 +7,7 @@ import shutil
 import subprocess
 import textwrap
 import time
-from typing import Callable
+from collections.abc import Callable
 from unittest import mock
 
 import pytest
@@ -235,6 +235,9 @@ enable-rbd-feature feature=exclusive-lock machine=simplevm subsystem=ceph volume
 enable-rbd-feature feature=object-map machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.tmp
 pre-start machine=simplevm subsystem=ceph volume_spec=cidata
 ensure-presence machine=simplevm subsystem=ceph volume_spec=cidata
+acquire-feature-flag-cache-lock path=/run/qemu.host.flags result=locked
+release-feature-flag-cache-lock path=/run/qemu.host.flags result=released
+vm-feature-flags flags=['lockv2'] vm=simplevm
 ensure-size machine=simplevm subsystem=ceph volume_spec=root
 start machine=simplevm subsystem=ceph volume_spec=root
 start-root machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.root
@@ -379,6 +382,7 @@ global-lock-release machine=simplevm result=unlocked subsystem=qemu
 qmp_capabilities arguments={} id=None machine=simplevm subsystem=qemu/qmp
 query-status arguments={} id=None machine=simplevm subsystem=qemu/qmp
 consul-register machine=simplevm
+check-disk-size action=none found=2147483648 machine=simplevm wanted=2147483648
 query-block arguments={} id=None machine=simplevm subsystem=qemu/qmp
 ensure-throttle action=throttle device=virtio0 machine=simplevm
 ensure-throttle-params machine=simplevm target_bps_rd=524288000 target_bps_wr=524288000 target_iops_rd=10000 target_iops_rd_max=20000 target_iops_rd_max_length=60 target_iops_wr=10000 target_iops_wr_max=20000 target_iops_wr_max_length=60
@@ -394,6 +398,11 @@ ensure-throttle-params machine=simplevm target_bps_rd=524288000 target_bps_wr=52
 block_set_io_throttle arguments={'device': 'virtio3', 'iops': 0, 'iops_rd': 10000, 'iops_wr': 10000, 'iops_rd_max': 20000, 'iops_rd_max_length': 60, 'iops_wr_max': 20000, 'iops_wr_max_length': 60, 'bps': 0, 'bps_wr': 524288000, 'bps_rd': 524288000} id=None machine=simplevm subsystem=qemu/qmp
 ensure-watchdog action=none machine=simplevm
 human-monitor-command arguments={'command-line': 'watchdog_action action=none'} id=None machine=simplevm subsystem=qemu/qmp
+rados-lock machine=simplevm subsystem=ceph
+lock machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.cidata
+rbd args=status --format json rbd.ssd/simplevm.root machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.root
+rbd> {"watchers":[{"address":"10.12.0.17:0/355818820","client":12554,"cookie":136790950404384}]}
+rbd machine=simplevm returncode=0 subsystem=ceph volume=rbd.ssd/simplevm.root
 release-lock count=0 machine=simplevm target=/run/qemu.simplevm.lock
 release-lock machine=simplevm result=unlocked target=/run/qemu.simplevm.lock
 """
@@ -426,6 +435,10 @@ def test_simple_vm_lifecycle_start_stop(vm: Agent, patterns: PatternsLib):
         """
 acquire-lock machine=simplevm target=/run/qemu.simplevm.lock
 acquire-lock count=1 machine=simplevm result=locked target=/run/qemu.simplevm.lock
+
+acquire-feature-flag-cache-lock path=/run/qemu.host.flags result=locked
+release-feature-flag-cache-lock path=/run/qemu.host.flags result=released
+vm-feature-flags flags=['lockv2'] vm=simplevm
 
 ensure-size machine=simplevm subsystem=ceph volume_spec=root
 start machine=simplevm subsystem=ceph volume_spec=root
@@ -503,6 +516,7 @@ global-lock-release machine=simplevm result=unlocked subsystem=qemu
 qmp_capabilities arguments={} id=None machine=simplevm subsystem=qemu/qmp
 query-status arguments={} id=None machine=simplevm subsystem=qemu/qmp
 consul-register machine=simplevm
+check-disk-size action=none found=2147483648 machine=simplevm wanted=2147483648
 query-block arguments={} id=None machine=simplevm subsystem=qemu/qmp
 ensure-throttle action=throttle device=virtio0 machine=simplevm
 ensure-throttle-params machine=simplevm target_bps_rd=524288000 target_bps_wr=524288000 target_iops_rd=10000 target_iops_rd_max=20000 target_iops_rd_max_length=60 target_iops_wr=10000 target_iops_wr_max=20000 target_iops_wr_max_length=60
@@ -518,6 +532,11 @@ ensure-throttle-params machine=simplevm target_bps_rd=524288000 target_bps_wr=52
 block_set_io_throttle arguments={'device': 'virtio3', 'iops': 0, 'iops_rd': 10000, 'iops_wr': 10000, 'iops_rd_max': 20000, 'iops_rd_max_length': 60, 'iops_wr_max': 20000, 'iops_wr_max_length': 60, 'bps': 0, 'bps_wr': 524288000, 'bps_rd': 524288000} id=None machine=simplevm subsystem=qemu/qmp
 ensure-watchdog action=none machine=simplevm
 human-monitor-command arguments={'command-line': 'watchdog_action action=none'} id=None machine=simplevm subsystem=qemu/qmp
+rados-lock machine=simplevm subsystem=ceph
+lock machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.cidata
+rbd args=status --format json rbd.ssd/simplevm.root machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.root
+rbd> {"watchers":[{"address":"...","client":...,"cookie":...}]}
+rbd machine=simplevm returncode=0 subsystem=ceph volume=rbd.ssd/simplevm.root
 release-lock count=0 machine=simplevm target=/run/qemu.simplevm.lock
 release-lock machine=simplevm result=unlocked target=/run/qemu.simplevm.lock
 """
@@ -782,11 +801,9 @@ ensure-state action=stop found=online machine=simplevm wanted=offline"""
     #
     # Force re-initialisation of Ceph structures.
     vm.__exit__(None, None, None)
-    # This is normally set through the CLI main code
-    vm.ceph_attach_on_enter = False
     vm.__enter__()
     assert not vm.ceph.attached
-    assert not any(vm.ceph.volumes.values())
+    assert not any(vm.ceph._volumes.values())
 
     vm.ensure_offline()  # ensure() resets the ceph instance so we call this directly.
     util.test_log_options["show_events"] = []
@@ -797,7 +814,7 @@ ensure-state action=stop found=online machine=simplevm wanted=offline"""
 ensure-state action=none found=offline machine=simplevm wanted=offline"""
     )
     assert not vm.ceph.attached
-    assert not any(vm.ceph.volumes.values())
+    assert not any(vm.ceph._volumes.values())
 
 
 @pytest.mark.live
@@ -1325,7 +1342,9 @@ ensure-routes action=finished iface=tpub3456 machine=simplepubvm subsystem=netwo
         "203.0.113.0/24": ["203.0.113.38"],
         "2001:db8:0:47::0/64": ["2001:db8:0:47::2014"],
     }
+    vm.__exit__(None, None, None)
     vm._update_from_enc()  # pyright: ignore[reportPrivateUsage]
+    vm.__enter__()
     new_guest_v4 = route_json_v4("203.0.113.38", "tpub3456")
     new_guest_v6 = route_json_v6("2001:db8:0:47::2014", "tpub3456")
 
@@ -2329,6 +2348,7 @@ simplevm              acquire-lock                   target='/run/qemu.simplevm.
 simplevm              acquire-lock                   count=1 result='locked' target='/run/qemu.simplevm.lock'
 
 simplevm              inmigrate
+vm-feature-flags               flags=['lockv2'] vm='simplevm'
 simplevm              start-server                   type='incoming' url='http://...test.gocept.net:.../'
 simplevm              setup-incoming-api             cookie='...'
 simplevm              consul-register-inmigrate
@@ -2358,8 +2378,7 @@ simplevm              received-finish-incoming
 simplevm     qemu/qmp query-status                   arguments={} id=None
 simplevm              consul-deregister-inmigrate
 simplevm              stop-server                    result='success' type='incoming'
-vm-feature-flags               flags=['lockv2'] vm='simplevm'
-simplevm              ensure-state                   action='' found='online' wanted='online'
+
 simplevm              consul-register
 simplevm              check-disk-size                action='none' found=... wanted=...
 simplevm              ensure-throttle...action='throttle' device='virtio0'
@@ -2533,9 +2552,8 @@ def test_create_vm_shows_error(vm, tmpdir):
     os.unlink("/etc/qemu/vm/simplevm.cfg")
     # Include testing the agent setup for this scenario.
     vm = Agent("simplevm")
-    with vm:
-        with pytest.raises(subprocess.CalledProcessError):
-            vm.ensure()
+    with vm, pytest.raises(subprocess.CalledProcessError):
+        vm.ensure()
     assert (
         Ellipsis(
             """\

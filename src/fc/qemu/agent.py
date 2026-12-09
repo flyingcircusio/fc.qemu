@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 import typing
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from enum import StrEnum
 from multiprocessing.pool import ThreadPool
 from pathlib import Path
@@ -21,7 +21,6 @@ from typing import (
     Any,
     ClassVar,
     Concatenate,
-    Generator,
     ParamSpec,
     TypeVar,
     cast,
@@ -478,8 +477,6 @@ class Agent:
     # this may change independently from fc.qemu releases.
     binary_generation = 0
 
-    ceph_attach_on_enter = True
-
     cfg: EncParametersDict
     cfg_obj: Config
     enc: EncDict | None
@@ -648,7 +645,6 @@ class Agent:
         Gives a quick status for each VM.
         """
         for vm in cls._vm_agents_for_host():
-            vm.ceph_attach_on_enter = False
             with vm:
                 running = vm.qemu.process_exists()
 
@@ -899,7 +895,6 @@ class Agent:
 
         # individual VMs ok?
         for vm in vms:
-            vm.ceph_attach_on_enter = False
             with vm:
                 try:
                     proc = vm.qemu.proc()
@@ -1183,7 +1178,6 @@ class Agent:
         self.consul_generation = self.enc["consul-generation"]
         self.qemu = Qemu(self.cfg)
         self.ceph = Ceph(self.cfg, self.enc)
-        self.ceph.attach_on_enter = self.ceph_attach_on_enter
         for attr in ["migration_ctl_address"]:
             setattr(self, attr, getattr(self, attr).format(**self.cfg))
         for candidate in [
@@ -1303,7 +1297,6 @@ class Agent:
 
     def cleanup_offline(self):
         if self.qemu.existing_run_files():
-            self.ceph.attach_volumes()
             if self.ceph.locked_by_me():
                 self.ceph.unlock()
             self.network.stop()
@@ -1315,7 +1308,6 @@ class Agent:
             self.log.info(
                 "ensure-state", wanted="offline", found="online", action="stop"
             )
-            self.ceph.attach_volumes()
             self.stop()
         else:
             self.log.info(
@@ -1337,8 +1329,6 @@ class Agent:
             self.cleanup_offline()
             return
 
-        self.ceph.attach_volumes()
-
         migration_errors = self.outmigrate()
         if migration_errors:
             # Stop here, do not clean up. This is fine as we may not have
@@ -1353,17 +1343,7 @@ class Agent:
         self.cleanup()
 
     def ensure_online_local(self):
-        # We report feature flags early and optimistically: we want
-        # to limit the VMs mobility early on as we can't ensure that
-        # potential migration steps have completely successfully and
-        # also can't rely on them completing and then maybe failing
-        # to set the flag.
-        self.report_supported_vm_feature_flags()  # first the host
-        self.report_vm_feature_flags()
-
-        self.ceph.attach_volumes()
         # Ensure state
-        agent_likely_ready = True
         if not self.qemu.is_running():
             current_host = self.requires_inmigrate_from()
             if current_host:
@@ -1389,32 +1369,16 @@ class Agent:
                     action="start",
                 )
                 self.start()
-                agent_likely_ready = False
         else:
             self.log.info(
                 "ensure-state", wanted="online", found="online", action=""
             )
-
-        # Perform ongoing adjustments of the operational parameters of the
-        # running VM.
-        self.network.start()
-        self.consul_register()
-        self.ensure_online_disk_size()
-        self.ensure_online_disk_throttle()
-        self.ensure_watchdog()
-        # Be aggressive/opportunistic about re-acquiring locks in case
-        # they were taken away. This has to happen before `ensure()` to guard
-        # the lock transition phase subsumed there.
-        self.ceph.lock()
-        self.ceph.ensure()
-        if agent_likely_ready:
-            # This requires guest agent interaction and we should only
-            # perform this when we haven't recently booted the machine to
-            # reduce the time we're unnecessarily waiting for timeouts.
-            self.ensure_thawed()
-            self.mark_qemu_binary_generation()
-            self.mark_qemu_guest_properties()
-            self.update_root_ssh_keys_cloudinit()
+            # Inmigrate and start already call _ensure_running_vm with
+            # appropriate assumptions about the agent state.
+            # This is continuous maintenance of a running VM so we assume
+            # the agent to be running as the VM should have had sufficient
+            # time to boot.
+            self._ensure_running_vm()
 
     def destroy(self, kill_supervisor: bool = False):
         timeout = TimeOut(15, interval=1, raise_on_timeout=False)
@@ -1622,20 +1586,79 @@ class Agent:
         except Exception:
             self.log.exception("consul-deregister-failed")
 
+    # start() and inmigrate() are the two vectors for a VM
+    # running on this host. They are similar but different.
+    # Keep them together here for easy comparison!
+
     @locked()
     @running(False)
     def start(self):
+        self._prepare_running_vm()
         self.ceph.start()
         self.generate_config()
-        self.network.start()
         self.qemu.start()
-        self.consul_register()
-        self.ensure_online_disk_throttle()
-        self.ensure_watchdog()
+        self._ensure_running_vm(agent_likely_ready=False)
         # We exit here without releasing the ceph lock in error cases
         # because the start may have failed because of an already running
         # process. Removing the lock in that case is dangerous. OTOH leaving
         # the lock is never dangerous. Lets go with that.
+
+    @locked()
+    @running(False)
+    def inmigrate(self):
+        self.log.info("inmigrate")
+        self._prepare_running_vm()
+        server = IncomingServer(self)
+        exitcode = server.run()
+        if not exitcode:
+            self._ensure_running_vm()
+        self.log.info("inmigrate-finished", exitcode=exitcode)
+        return exitcode
+
+    def _prepare_running_vm(self):
+        """Prepare the environment for a VM running here.
+
+        This is code that if it fails, we MUST abort the VM start.
+
+        """
+        # We report feature flags early and optimistically: we want
+        # to limit the VMs mobility early on as we can't ensure that
+        # potential migration steps have completely successfully and
+        # also can't rely on them completing and then maybe failing
+        # to set the flag.
+        # Note: Those reports may fail, if the directory isn't online.
+        # this explicitly causes the VM not to start and not to inmigrate.
+        # to avoid inconsistencies between effective flags and actual VM
+        # state when we implicitly migrate the locks in LOCK_V2.
+        self.report_supported_vm_feature_flags()
+        self.report_vm_feature_flags()
+
+    def _ensure_running_vm(self, agent_likely_ready: bool = True):
+        """Ensure all parameteres of a running VM are in proper state.
+
+        Failures must not leave a VM broken or cause crashes.
+
+        It's intended to be idempotent/convergent so can be called gratuitously.
+
+        """
+        self.network.start()
+        self.consul_register()
+        self.ensure_online_disk_size()
+        self.ensure_online_disk_throttle()
+        self.ensure_watchdog()
+        # Be aggressive/opportunistic about re-acquiring locks in case
+        # they were taken away. This has to happen before `ensure()` to guard
+        # the lock transition phase subsumed there.
+        self.ceph.lock()
+        self.ceph.ensure()
+        if agent_likely_ready:
+            # This requires guest agent interaction and we should only perform
+            # this when we haven't recently (cold) booted the machine to
+            # reduce the time we're unnecessarily waiting for timeouts.
+            self.ensure_thawed()
+            self.mark_qemu_binary_generation()
+            self.mark_qemu_guest_properties()
+            self.update_root_ssh_keys_cloudinit()
 
     @contextlib.contextmanager
     def frozen_vm(self):
@@ -1831,17 +1854,6 @@ class Agent:
             return locked_by
 
         return None
-
-    @locked()
-    @running(False)
-    def inmigrate(self):
-        self.log.info("inmigrate")
-        server = IncomingServer(self)
-        exitcode = server.run()
-        if not exitcode:
-            self.ensure_online_local()
-        self.log.info("inmigrate-finished", exitcode=exitcode)
-        return exitcode
 
     @locked()
     @running(True)
