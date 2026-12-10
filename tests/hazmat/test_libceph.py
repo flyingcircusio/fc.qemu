@@ -17,13 +17,14 @@ from fc.qemu.hazmat.libceph import (
 @pytest.mark.live
 def test_rbd_basic_api(ceph_inst):
     pool = ceph_inst.ioctxs["rbd.ssd"]
+    image_name = f"{ceph_inst.cfg['name']}.test"
 
     with pytest.raises(ImageNotFound):
-        Image(pool, "test")
+        Image(pool, image_name)
 
-    ceph_inst.rbd.create(pool, "test", 1000)
+    ceph_inst.rbd.create(pool, image_name, 1000)
 
-    image = Image(pool, "test")
+    image = Image(pool, image_name)
 
     assert image.info.size == 1000
     image.resize(2000)
@@ -68,7 +69,7 @@ def test_rbd_basic_api(ceph_inst):
         "size": 2000,
     }
 
-    snap_image = Image(pool, "test", "foo")
+    snap_image = Image(pool, image_name, "foo")
     snap_image.map()
     snap_image.unmap()
 
@@ -76,7 +77,7 @@ def test_rbd_basic_api(ceph_inst):
 
     assert image.list_snaps() == []
 
-    ceph_inst.rbd.remove(pool, "test")
+    ceph_inst.rbd.remove(pool, image_name)
 
     image.close()
     assert image.closed
@@ -89,13 +90,14 @@ def test_rbd_unexpected_output_does_not_cause_image_not_found(
     ceph_inst, monkeypatch
 ):
     pool = ceph_inst.ioctxs["rbd.ssd"]
+    image_name = f"{ceph_inst.cfg['name']}.test"
 
     def failing_cmd(*args, **kw):
         raise CalledProcessError(returncode=1, cmd="foo", output="foobar")
 
     monkeypatch.setattr(util, "cmd", failing_cmd)
     with pytest.raises(CalledProcessError):
-        Image(pool, "test")
+        Image(pool, image_name)
 
 
 @pytest.mark.live
@@ -103,13 +105,14 @@ def test_rbd_unexpected_exception_does_not_cause_image_not_found(
     ceph_inst, monkeypatch
 ):
     pool = ceph_inst.ioctxs["rbd.ssd"]
+    image_name = f"{ceph_inst.cfg['name']}.test"
 
     def failing_cmd(*args, **kw):
         raise KeyError()
 
     monkeypatch.setattr(util, "cmd", failing_cmd)
     with pytest.raises(KeyError):
-        Image(pool, "test")
+        Image(pool, image_name)
 
 
 LAYERING = {"layering"}

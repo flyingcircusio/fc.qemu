@@ -279,7 +279,7 @@ def test_ceph_stop_leaves_a_foreign_rados_lock_alone(ceph_with_volumes):
     ceph.vm_lock.unlock()
     ceph.rados.lock_exclusive(
         ceph.orchestration_pool,
-        "simplevm",
+        ceph.cfg["name"],
         ceph.vm_lock.LOCK_NAME,
         "someotherhost",
         namespace=ceph.vm_lock.NAMESPACE,
@@ -316,8 +316,9 @@ def test_an_exclusive_lock_is_discovered_by_features(ceph_inst):
     lock away from its qemu process.
     """
     pool = ceph_inst.ioctxs["rbd.ssd"]
-    libceph.RBD().create(pool, "lockfmt", 10 * 1024 * 1024)
-    volume = Volume(ceph_inst, pool, "lockfmt")
+    image_name = f"{ceph_inst.cfg['name']}.lockfmt"
+    libceph.RBD().create(pool, image_name, 10 * 1024 * 1024)
+    volume = Volume(ceph_inst, pool, image_name)
     volume.rbdimage.ensure_feature("exclusive-lock")
     assert volume.lock_status() is None
 
@@ -338,7 +339,7 @@ def test_an_exclusive_lock_is_discovered_by_features(ceph_inst):
     assert locker.address
 
     volume.close()
-    libceph.RBD().remove(pool, "lockfmt")
+    libceph.RBD().remove(pool, image_name)
 
 
 @pytest.mark.live
@@ -346,8 +347,9 @@ def test_ceph_exclusive_lock_can_be_taken_twice_with_same_cookie(ceph_inst):
     """Test case where failed migrations leave inconsistent locking."""
     ceph = ceph_inst
     pool = ceph.ioctxs["rbd.ssd"]
-    libceph.RBD().create(pool, "test", 1024)
-    img = libceph.Image(pool, "test")
+    image_name = f"{ceph.cfg['name']}.test"
+    libceph.RBD().create(pool, image_name, 1024)
+    img = libceph.Image(pool, image_name)
     img.lock_exclusive("cookie-1")
     img.lock_exclusive("cookie-1")
     with pytest.raises(libceph.ImageBusy):
@@ -404,8 +406,9 @@ def test_lock_is_idempotent(ceph_with_volumes):
 
 
 def test_multiple_images_raises_error(ceph_inst):
-    libceph.RBD().create(ceph_inst.ioctxs["rbd.hdd"], "simplevm.root", 1024)
-    libceph.RBD().create(ceph_inst.ioctxs["rbd.ssd"], "simplevm.root", 1024)
+    name = f"{ceph_inst.cfg['name']}.root"
+    libceph.RBD().create(ceph_inst.ioctxs["rbd.hdd"], name, 1024)
+    libceph.RBD().create(ceph_inst.ioctxs["rbd.ssd"], name, 1024)
     root_spec = ceph_inst.specs["root"]
     assert sorted(root_spec.exists_in_pools()) == ["rbd.hdd", "rbd.ssd"]
     with pytest.raises(RuntimeError):
@@ -756,9 +759,10 @@ def test_fc_seed(ceph_with_volumes_ci):
 
 def test_cloud_init_seed_simple(ceph_inst_cloudinit_enc):
     ceph = ceph_inst_cloudinit_enc
+    rg = ceph.cfg["resource_group"]
     libceph.RBD().create(
         ceph.ioctxs["rbd.ssd"],
-        "simplevm.cidata",
+        f"{ceph.cfg['name']}.cidata",
         ceph.cfg["cidata_size"],
     )
 
@@ -779,7 +783,7 @@ def test_cloud_init_seed_simple(ceph_inst_cloudinit_enc):
                 "login_shell": "/bin/zsh",
                 "name": "Test Benutzer",
                 "password": "{CRYPT}$6$rounds=656000$foobar",
-                "permissions": {"test": ["login", "sudo-srv"]},
+                "permissions": {rg: ["login", "sudo-srv"]},
                 "ssh_pubkey": [
                     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIO+C/OaWGUbNrf45RYxzgxzX2OZBPLH9VararPYDuorg"
                 ],
@@ -787,10 +791,10 @@ def test_cloud_init_seed_simple(ceph_inst_cloudinit_enc):
             }
         ]
         cidata_spec.start()
-        directory_mock.list_users.assert_called_once_with("test")
+        directory_mock.list_users.assert_called_once_with(rg)
     with cidata_spec.volume.mounted() as target:
         metadata_file = target / "meta-data"
-        assert metadata_file.read_text() == "instance-id: simplevm\n"
+        assert metadata_file.read_text() == f"instance-id: {ceph.cfg['name']}\n"
         userdata_file = target / "user-data"
         userdata_content = userdata_file.read_text()
         assert userdata_content.startswith("#cloud-config\n")
@@ -802,7 +806,7 @@ def test_cloud_init_seed_simple(ceph_inst_cloudinit_enc):
             "package_update": True,
             "package_upgrade": True,
             "packages": ["qemu-guest-agent"],
-            "hostname": "simplevm",
+            "hostname": ceph.cfg["name"],
             "updates": {
                 "network": {
                     "when": [
@@ -870,7 +874,7 @@ def test_cloud_init_seed_routed_pub(ceph_inst_cloudinit_enc):
     ceph.enc["parameters"]["interfaces"]["pub"]["routed"] = True
     libceph.RBD().create(
         ceph.ioctxs["rbd.ssd"],
-        "simplevm.cidata",
+        f"{ceph.cfg['name']}.cidata",
         ceph.cfg["cidata_size"],
     )
 
@@ -916,22 +920,22 @@ def test_rbd_pool_migration(ceph_inst, patterns) -> None:
     ceph_inst.cfg["cidata_size"] = 10 * 1024 * 1024
     libceph.RBD().create(
         ceph_inst.ioctxs["rbd.ssd"],
-        "simplevm.root",
+        f"{ceph_inst.cfg['name']}.root",
         ceph_inst.cfg["root_size"],
     )
     libceph.RBD().create(
         ceph_inst.ioctxs["rbd.ssd"],
-        "simplevm.tmp",
+        f"{ceph_inst.cfg['name']}.tmp",
         ceph_inst.cfg["tmp_size"],
     )
     libceph.RBD().create(
         ceph_inst.ioctxs["rbd.ssd"],
-        "simplevm.swap",
+        f"{ceph_inst.cfg['name']}.swap",
         ceph_inst.cfg["swap_size"],
     )
     libceph.RBD().create(
         ceph_inst.ioctxs["rbd.ssd"],
-        "simplevm.cidata",
+        f"{ceph_inst.cfg['name']}.cidata",
         ceph_inst.cfg["cidata_size"],
     )
     assert ceph_inst.specs["root"].exists_in_pool() == "rbd.ssd"

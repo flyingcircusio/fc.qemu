@@ -22,6 +22,10 @@ def qemu_with_pid_file(tmp_path):
             "-name",
             "testvmwithverylongname,process=kvm.testvmwithverylongname",
             "-nodefaults",
+            # Concurrent VM starts of other tests refuse to run next to a
+            # qemu process whose memory they cannot account for.
+            "-m",
+            "16",
             "-pidfile",
             str(pid_file),
         ]

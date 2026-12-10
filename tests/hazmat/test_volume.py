@@ -50,13 +50,13 @@ def test_volume_presence(ceph_inst, tmp_spec):
     assert tmp_spec.volume.rbdimage
     assert tmp_spec.volume.rbdimage is ceph_inst.volumes["tmp"].rbdimage
     # Check that ensure_presence is fine with being called multiple times.
-    assert tmp_spec.volume.fullname == "rbd.hdd/simplevm.tmp"
+    assert tmp_spec.volume.fullname == f"rbd.hdd/{ceph_inst.cfg['name']}.tmp"
     tmp_spec.ensure_presence()
     assert tmp_spec.exists_in_pool() == "rbd.hdd"
     assert tmp_spec.exists_in_pools() == ["rbd.hdd"]
 
 
-def test_volume_snapshot(tmp_spec):
+def test_volume_snapshot(ceph_inst, tmp_spec):
     tmp_spec.ensure_presence()
     volume = tmp_spec.volume
 
@@ -64,7 +64,7 @@ def test_volume_snapshot(tmp_spec):
     snaps = list(volume.snapshots)
     assert len(snaps) == 1
     snapshot = snaps[0]
-    assert snapshot.name == "simplevm.tmp"
+    assert snapshot.name == f"{ceph_inst.cfg['name']}.tmp"
     assert snapshot.snapname == "s0"
     assert snapshot.size == volume.size
     assert snapshot.id == volume.snapshots["s0"].id
