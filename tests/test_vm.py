@@ -237,7 +237,7 @@ pre-start machine=simplevm subsystem=ceph volume_spec=cidata
 ensure-presence machine=simplevm subsystem=ceph volume_spec=cidata
 acquire-feature-flag-cache-lock path=/run/qemu.host.flags result=locked
 release-feature-flag-cache-lock path=/run/qemu.host.flags result=released
-vm-feature-flags flags=['lockv2'] vm=simplevm
+vm-feature-flags flags=['lockv2'] machine=simplevm
 ensure-size machine=simplevm subsystem=ceph volume_spec=root
 start machine=simplevm subsystem=ceph volume_spec=root
 start-root machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.root
@@ -438,7 +438,7 @@ acquire-lock count=1 machine=simplevm result=locked target=/run/qemu.simplevm.lo
 
 acquire-feature-flag-cache-lock path=/run/qemu.host.flags result=locked
 release-feature-flag-cache-lock path=/run/qemu.host.flags result=released
-vm-feature-flags flags=['lockv2'] vm=simplevm
+vm-feature-flags flags=['lockv2'] machine=simplevm
 
 ensure-size machine=simplevm subsystem=ceph volume_spec=root
 start machine=simplevm subsystem=ceph volume_spec=root
@@ -2348,7 +2348,7 @@ simplevm              acquire-lock                   target='/run/qemu.simplevm.
 simplevm              acquire-lock                   count=1 result='locked' target='/run/qemu.simplevm.lock'
 
 simplevm              inmigrate
-vm-feature-flags               flags=['lockv2'] vm='simplevm'
+simplevm              vm-feature-flags               flags=['lockv2']
 simplevm              start-server                   type='incoming' url='http://...test.gocept.net:.../'
 simplevm              setup-incoming-api             cookie='...'
 simplevm              consul-register-inmigrate

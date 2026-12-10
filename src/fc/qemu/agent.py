@@ -624,7 +624,7 @@ class Agent:
             # `.value`: xmlrpc cannot marshal str subclasses.
             VMFeatureFlags.LOCK_V2.value,
         ]
-        log.info("vm-feature-flags", vm=self.name, flags=flags)
+        self.log.info("vm-feature-flags", flags=flags)
         d.report_vm_feature_flags(self.name, flags)
 
     @classmethod
