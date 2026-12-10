@@ -8,6 +8,7 @@ from fc.qemu.hazmat.qemu import (
     is_qemu_proc,
     is_supervisor_cmdline,
 )
+from fc.qemu.util import ControlledRuntimeException
 
 
 def test_write_file_no_error(guest_agent):
@@ -271,3 +272,39 @@ def test_is_supervisor_cmdline():
     )
     assert not is_supervisor_cmdline([])
     assert not is_supervisor_cmdline(None)
+
+
+def _qemu_proc(*args):
+    return Mock(info={"cmdline": ["qemu-system-x86_64", *args]})
+
+
+def test_booked_memory_ignores_cpu_scanner(monkeypatch):
+    monkeypatch.setattr(
+        "fc.qemu.hazmat.qemu.get_running_qemu_processes",
+        lambda: [
+            _qemu_proc("-name", "fc-qemu-cpuscan", "-cpu", "qemu64"),
+            _qemu_proc("-name", "simplevm", "-m", "128"),
+        ],
+    )
+    qemu = Qemu({"name": "simplevm", "id": 1234})
+    qemu.vm_expected_overhead = 10
+    assert qemu._current_vms_booked_memory() == 138
+
+
+def test_booked_memory_ignores_machine_type_query(monkeypatch):
+    monkeypatch.setattr(
+        "fc.qemu.hazmat.qemu.get_running_qemu_processes",
+        lambda: [_qemu_proc("-machine", "help")],
+    )
+    qemu = Qemu({"name": "simplevm", "id": 1234})
+    assert qemu._current_vms_booked_memory() == 0
+
+
+def test_booked_memory_refuses_other_processes_without_memory(monkeypatch):
+    monkeypatch.setattr(
+        "fc.qemu.hazmat.qemu.get_running_qemu_processes",
+        lambda: [_qemu_proc("-name", "somethingelse")],
+    )
+    qemu = Qemu({"name": "simplevm", "id": 1234})
+    with pytest.raises(ControlledRuntimeException):
+        qemu._current_vms_booked_memory()
