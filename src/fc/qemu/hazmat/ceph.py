@@ -386,6 +386,7 @@ class RootSpec(VolumeSpecification):
         output = self.cmd(
             f"rbd status --format json {self.volume.fullname}",
             encoding="utf-8",
+            merge_stderr=False,
         )
         migration = json.loads(output).get("migration", None)
         if not migration:

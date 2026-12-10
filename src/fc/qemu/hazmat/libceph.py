@@ -123,6 +123,7 @@ class Rados:
             f"ceph -c {self.conffile} --name {self.name} {format_arg} {shargs}",
             log=self.log,
             log_error_verbose=False,
+            merge_stderr=not use_json,
         )
         if use_json:
             result = json.loads(result)
@@ -135,6 +136,7 @@ class Rados:
             f"rbd -c {self.conffile} --name {self.name} {format_arg} {shargs}",
             log=self.log,
             log_error_verbose=False,
+            merge_stderr=not use_json,
         )
         if use_json:
             result = json.loads(result)
@@ -147,6 +149,7 @@ class Rados:
             f"rados -c {self.conffile} --name {self.name} {format_arg} {shargs}",
             log=self.log,
             log_error_verbose=False,
+            merge_stderr=not use_json,
         )
         if use_json:
             result = json.loads(result)
@@ -295,9 +298,10 @@ class Image:
             self.ioctx.rados.rbd_("info", f"{self.ioctx.name}/{self.name}")
         except subprocess.CalledProcessError as e:
             stdout = e.stdout.strip()
+            # Compare whole lines: ceph may print warnings around the error.
             if (
-                stdout
-                == f"rbd: error opening image {self.name}: (2) No such file or directory"
+                f"rbd: error opening image {self.name}: (2) No such file or directory"
+                in stdout.splitlines()
             ):
                 raise ImageNotFound(self.name)
             raise
