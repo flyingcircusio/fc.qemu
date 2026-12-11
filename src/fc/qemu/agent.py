@@ -369,6 +369,13 @@ class DummyAgent:
 
 
 class VMFeatureFlags(StrEnum):
+    # WARNING:
+    #
+    # The feature flag mechanism is underdesigned. When adding new feature
+    # flags we need to revisit them or we might risk inconsistencies (not
+    # necessarily Ceph but in general).
+    #
+    # See PL-135939 for details.
     LOCK_V2 = "lockv2"
 
 
