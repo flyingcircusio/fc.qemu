@@ -88,7 +88,7 @@ class NixOS(Component):
                 "location": "test",
                 # Uncomment this if you want to use a developer copy. See also environment.cfg and provision.sh
                 # "environment_url": "file:///home/developer/fc-nixos/channels",
-                "kvm_net_memory": "2000",
+                "kvm_net_memory": "6144",
                 # This secret needs to be kept in sync with the
                 # ENC in the kvm_host_ceph.nix test suite.
                 "secret_salt": "salt-for-host-dhkasjy9",

@@ -223,6 +223,10 @@ def get_running_qemu_processes() -> list[psutil.Process]:
     ]
 
 
+# `-name` of the qemu processes that `cpuscan` uses to probe CPU models.
+CPUSCAN_NAME = "fc-qemu-cpuscan"
+
+
 class Qemu(object):
     prefix = Path("/")
     executable = "qemu-system-x86_64"
@@ -393,6 +397,18 @@ class Qemu(object):
         """
         total = 0
         for proc in get_running_qemu_processes():
+            cmdline = proc.info["cmdline"]
+            if (
+                "-m" not in cmdline
+                and (
+                    # `cpuscan` probing a CPU model.
+                    CPUSCAN_NAME in cmdline
+                    # `Qemu` asking for the supported machine types.
+                    or cmdline[1:] == ["-machine", "help"]
+                )
+            ):
+                # Quits right away, this is not a VM.
+                continue
             try:
                 m_flag = proc.info["cmdline"].index("-m")
                 memory = int(proc.info["cmdline"][m_flag + 1])

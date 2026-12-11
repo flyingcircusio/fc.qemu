@@ -1,7 +1,12 @@
+import contextlib
 import errno
+import fcntl
+import ipaddress
+import itertools
 import json
 import os
 import random
+import re
 import shutil
 import socket
 import subprocess
@@ -533,12 +538,146 @@ def ceph_mock(request, monkeypatch, tmp_path):
     yield
 
 
+########################################################
+# Per-test identity
+#
+# Every test gets a token that is unique among all concurrently running tests
+# (xdist worker number + a per-worker counter). Everything a test creates on
+# the shared host (VM names, VM ids/ports/taps, rbd images, processes) carries
+# it, and every cleanup is scoped to it. That is what makes it safe to run
+# live tests in parallel without any bookkeeping in the tests themselves.
+#
+# Log output is mapped back to the canonical names (`simplevm`, 2345, ...) so
+# the expected outputs in the tests do not need to know about tokens.
+
+# Far away from any number that appears in expected outputs (iops limits...),
+# as ids are mapped back to the canonical ones in the logs. id + 20000 (the
+# monitor port) must stay below 65536.
+VM_ID_BASE = 40000
+VM_IDS_PER_WORKER = 10
+
+# The one VM name that is *not* dynamic: `named_vm(..., static=True)`. Dynamic
+# names always carry a token suffix, so they can never be equal to it.
+STATIC_VM_NAME = "simplevm"
+
+_token_counter = itertools.count()
+
+
+def worker_number() -> int:
+    worker = os.environ.get("PYTEST_XDIST_WORKER", "gw0")
+    return int(worker.removeprefix("gw"))
+
+
+class Ident:
+    """Names and ids for one test."""
+
+    def __init__(self):
+        self.worker = worker_number()
+        self.token = f"t{self.worker}x{next(_token_counter):04d}"
+        self._ids = 0
+        # (actual, canonical) textual prefixes of the guest networks of this
+        # test's VMs, see `unique_networks`.
+        self.address_aliases: list[tuple[str, str]] = []
+
+    def name(self, base: str) -> str:
+        return f"{base}{self.token}"
+
+    def to_actual(self, text: str) -> str:
+        """Translate canonical guest addresses (as in the fixtures) in `text`
+        to the ones this test's VMs actually use."""
+        for actual, canonical in self.address_aliases:
+            text = text.replace(canonical, actual)
+        return text
+
+    def to_canonical(self, text: str) -> str:
+        """Translate this test's actual guest addresses back to the canonical
+        ones from the fixtures."""
+        for actual, canonical in self.address_aliases:
+            text = text.replace(actual, canonical)
+        return text
+
+    def new_vm_id(self) -> int:
+        assert self._ids < VM_IDS_PER_WORKER, "too many VMs in one test"
+        result = VM_ID_BASE + self.worker * VM_IDS_PER_WORKER + self._ids
+        self._ids += 1
+        return result
+
+    @staticmethod
+    def vm_ids_of_worker(worker: int) -> range:
+        first = VM_ID_BASE + worker * VM_IDS_PER_WORKER
+        return range(first, first + VM_IDS_PER_WORKER)
+
+
+@pytest.fixture(autouse=True)
+def only_own_vms_count_as_booked_memory(request, monkeypatch, ident):
+    """Keep other tests' qemu processes out of the memory accounting.
+
+    Otherwise VMs of all workers add up to more memory than may be booked, and
+    other tests' processes without `-m` could make
+    `Qemu._current_vms_booked_memory` refuse a VM start. Own VMs are those with this test's token or,
+    for the one test using `static_vm`, the static name.
+    """
+    names = [rf"\S*{ident.token}"]
+    if "static_vm" in request.fixturenames:
+        names.append(STATIC_VM_NAME)
+    own_vm = re.compile(rf"-name ({'|'.join(names)}),")
+    original = fc.qemu.hazmat.qemu.get_running_qemu_processes
+
+    def get_running_qemu_processes():
+        return [
+            p
+            for p in original()
+            if own_vm.search(" ".join(p.info["cmdline"] or []))
+        ]
+
+    monkeypatch.setattr(
+        fc.qemu.hazmat.qemu,
+        "get_running_qemu_processes",
+        get_running_qemu_processes,
+    )
+
+
+@pytest.fixture(autouse=True)
+def ident(request):
+    ident = Ident()
+    yield ident
+    if request.node.get_closest_marker("live"):
+        clean_rbd_images(ident.token)
+        kill_vm_processes(ident.token)
+        # Lock, pid and socket files are keyed by VM name.
+        for path in Path("/run").glob(f"qemu.*{ident.token}*"):
+            path.unlink(missing_ok=True)
+
+
+def _register_aliases(actual: str, canonical: str):
+    from fc.qemu import util
+
+    util.log_aliases.append((actual, canonical))
+
+
+def kill_vm_processes(token: str):
+    """Kill the VM (and supervisor) processes belonging to this test only."""
+    assert_call(["pkill", "-A", "-f", token], exit_codes=[0, 1])
+
+
+def vm_cmdline_matches(proc: psutil.Process, token: str) -> bool:
+    try:
+        return any(token in arg for arg in proc.cmdline())
+    except psutil.Error:  # pragma: no cover - the process went away
+        return False
+
+
 @pytest.fixture
-def ceph_inst(request, ceph_mock):
+def ceph_inst(request, ceph_mock, ident):
+    is_live = request.node.get_closest_marker("live")
+    name = ident.name("simplevm")
+    _register_aliases(name, "simplevm")
     cfg = {
         "resource_group": "test",
         "rbd_pool": "rbd.hdd",
-        "name": "simplevm",
+        # Even with mocked ceph: volumes get mapped and mounted at
+        # /mnt/rbd/<pool>/<name>.<suffix>, which is host-global.
+        "name": name,
         "disk": 10,
         "tmp_size": 1024 * 1024,
         "swap_size": 1024 * 1024,
@@ -548,7 +687,6 @@ def ceph_inst(request, ceph_mock):
     }
     enc = {"parameters": {"environment_class_type": "nixos"}}
     ceph = Ceph(cfg, enc)
-    is_live = request.node.get_closest_marker("live")
     if is_live is not None:
         ceph.CREATE_VM = "rbd create rbd.hdd/{name} --size 10G"
     else:
@@ -601,15 +739,20 @@ def legacy_images(ceph_inst):
 
 
 @pytest.fixture
-def ceph_inst_cloudinit_enc(ceph_inst):
+def ceph_inst_cloudinit_enc(ceph_inst, ident):
+    # The users file is written to the real /etc/qemu/users/<rg>.json, so the
+    # resource group must not be shared between concurrently running tests.
+    rg = ident.name("test")
+    _register_aliases(rg, "test")
+    ceph_inst.cfg["resource_group"] = rg
     ceph_inst.cfg["tmp_size"] = 500 * 1024 * 1024
     ceph_inst.cfg["cidata_size"] = 10 * 1024 * 1024
     ceph_inst.enc = {
-        "name": "simplevm",
+        "name": ceph_inst.cfg["name"],
         "parameters": {
             "environment_class": "Ubuntu",
             "environment_class_type": "cloudinit",
-            "resource_group": "test",
+            "resource_group": rg,
             "disk": 10,
             "interfaces": {
                 "pub": {
@@ -635,7 +778,7 @@ def ceph_inst_cloudinit_enc(ceph_inst):
         },
     }
     yield ceph_inst
-    Path("/etc/qemu/users/test.json").unlink(missing_ok=True)
+    Path(f"/etc/qemu/users/{rg}.json").unlink(missing_ok=True)
 
 
 def print2(*args, **kw):
@@ -644,11 +787,13 @@ def print2(*args, **kw):
         print(*args, file=f, **kw)
 
 
-@pytest.fixture(autouse=True)
-def clean_rbd_pools(request, kill_vms, ceph_mock):
-    is_live = request.node.get_closest_marker("live")
-    if not is_live:
-        return
+def clean_rbd_images(token: str | None = None):
+    """Remove rbd images (and their locks) from the live cluster.
+
+    With a `token` only the images belonging to that test are touched, which
+    is what tests do for themselves. Without, everything that is not a base
+    image goes: this is the one-off wipe at the start of a session.
+    """
 
     def images_to_clean() -> list[str]:
         images = []
@@ -667,11 +812,19 @@ def clean_rbd_pools(request, kill_vms, ceph_mock):
                     raise
             for line in stdout.splitlines():
                 image = line.strip().decode("ascii")
-                if not image or "-" in image:  # empty line or base image
+                if not image:
+                    continue
+                if token is None:
+                    if "-" in image:  # base image
+                        continue
+                elif token not in image:
                     continue
                 images.append(f"{pool}/{image}")
 
         return images
+
+    if token is not None:
+        unmap_images_of(token)
 
     passes = 0
     while images := images_to_clean():
@@ -750,12 +903,13 @@ def clean_rbd_pools(request, kill_vms, ceph_mock):
             subprocess.run(f"rbd rm {image}", shell=True)
         passes += 1
 
-    # Unmap all mapped devices
-    for rbd_dev in Path("/dev/").glob("rbd?"):
-        subprocess.run(["rbd", "unmap", str(rbd_dev)])
-    subprocess.check_call(
-        ["rbd-locktool", "-vvvv", "-u", "-f", "rbd/.maintenance"],
-    )
+    if token is None:
+        # Unmap all mapped devices
+        for rbd_dev in Path("/dev/").glob("rbd?"):
+            subprocess.run(["rbd", "unmap", str(rbd_dev)])
+        subprocess.check_call(
+            ["rbd-locktool", "-vvvv", "-u", "-f", "rbd/.maintenance"],
+        )
 
     # Drop the per-VM rados lock sidecar objects. A leftover object is
     # harmless - `VMLockManager._ensure_lock_object` is idempotent - but a lock
@@ -772,28 +926,128 @@ def clean_rbd_pools(request, kill_vms, ceph_mock):
     for line in sidecars.stdout.splitlines():
         if not (obj := line.strip()):
             continue
+        if token is not None and not (token in obj or obj == token.rstrip(".")):
+            continue
         print2(f"rados -p {pool} -N {namespace} rm {obj}")
         subprocess.run(
             ["rados", "-p", pool, "-N", namespace, "rm", obj],
         )
 
 
+def unmap_images_of(token: str):
+    showmapped = subprocess.run(
+        ["rbd", "showmapped", "--format", "json"],
+        capture_output=True,
+        text=True,
+    )
+    try:
+        mapped = json.loads(showmapped.stdout or "[]")
+    except json.JSONDecodeError:
+        return
+    for entry in mapped:
+        if token in entry.get("name", ""):
+            subprocess.run(["rbd", "unmap", entry["device"]])
+
+
 ########################################################
 # qemu/kvm related fixtures
 
 
-def named_vm(name, request, clean_environment, monkeypatch, tmpdir):
+def unique_networks(
+    networks: dict[str, list[str]], vm_id: int, ident: Ident
+) -> dict[str, list[str]]:
+    """Move a VM's guest networks to prefixes unique to this VM.
+
+    Host routes for the guest addresses all go into the one shared VRF table,
+    and the kernel refuses a second route to the same address on another tap
+    device. Concurrently running tests therefore must not use the same guest
+    addresses.
+
+    Only the network part is replaced (IPv4: /24, IPv6: /64), so the host
+    parts, and thus the order of addresses in the logs and in the routing
+    table, stay the same. Logs are mapped back to the canonical addresses,
+    `Ident.to_actual`/`to_canonical` translate in the tests.
+    """
+    offset = vm_id - VM_ID_BASE
+    assert 0 <= offset < 256, offset
+    result: dict[str, list[str]] = {}
+    for network, addresses in networks.items():
+        net = ipaddress.ip_network(network)
+        if net.version == 4:
+            assert net.prefixlen == 24, network
+            canonical = network.rsplit(".", 1)[0] + "."
+            actual = f"198.18.{offset}."
+        else:
+            assert net.prefixlen == 64, network
+            head = network.split("::")[0].split(":")
+            assert len(head) == 4, network
+            canonical = ":".join(head) + ":"
+            head[2] = f"{0x1000 + offset:x}"
+            actual = ":".join(head) + ":"
+        if (actual, canonical) not in ident.address_aliases:
+            ident.address_aliases.append((actual, canonical))
+            _register_aliases(actual, canonical)
+        result[network.replace(canonical, actual)] = [
+            address.replace(canonical, actual) for address in addresses
+        ]
+    for network, addresses in result.items():
+        # The textual mapping only works if the kernel (and the ipaddress
+        # module) spell the actual addresses the same way.
+        assert str(ipaddress.ip_network(network)) == network
+        for address in addresses:
+            assert str(ipaddress.ip_address(address)) == address
+    return result
+
+
+def write_unique_vm_cfg(name, config_dir, ident):
+    """Write `fixtures/<name>.yaml` as a VM with this test's own identity.
+
+    Returns the VM's actual name.
+    """
+    import yaml
+
+    cfg = Path(__file__).parent / "fixtures" / f"{name}.yaml"
+    data = yaml.safe_load(cfg.read_text())
+    canonical_id = data["parameters"]["id"]
+    actual_name = ident.name(name)
+    actual_id = ident.new_vm_id()
+    data["name"] = data["parameters"]["name"] = actual_name
+    data["parameters"]["id"] = actual_id
+    for interface in data["parameters"]["interfaces"].values():
+        if interface.get("networks"):
+            interface["networks"] = unique_networks(
+                interface["networks"], actual_id, ident
+            )
+    (config_dir / f"{actual_name}.cfg").write_text(yaml.safe_dump(data))
+    _register_aliases(actual_name, name)
+    # Ports are derived from the id (monitor = id + 20000).
+    _register_aliases(str(actual_id + 20000), str(canonical_id + 20000))
+    _register_aliases(str(actual_id), str(canonical_id))
+    return actual_name
+
+
+def named_vm(
+    name, request, clean_environment, monkeypatch, tmpdir, ident, static=False
+):
+    """Create an agent for the VM defined in `fixtures/<name>.yaml`.
+
+    By default the VM gets a name and id that are unique to this test (see
+    `Ident`), so any number of tests can run side by side. `static=True`
+    keeps the name and id from the fixture file. Only one test (the
+    migration) uses that, as it needs the same VM on two hosts, and nothing
+    else may use the static name.
+    """
     import fc.qemu.hazmat.qemu
 
     monkeypatch.setattr(fc.qemu.hazmat.qemu.Qemu, "guestagent_timeout", 0.1)
 
     cfg = Path(__file__).parent / "fixtures" / f"{name}.yaml"
-    shutil.copy(
-        cfg, fc.qemu.hazmat.qemu.Qemu.prefix / f"etc/qemu/vm/{name}.cfg"
-    )
-    Path(
-        fc.qemu.hazmat.qemu.Qemu.prefix / f"etc/qemu/vm/.{name}.cfg.staging"
-    ).unlink(missing_ok=True)
+    config_dir = fc.qemu.hazmat.qemu.Qemu.prefix / "etc/qemu/vm"
+    if static:
+        shutil.copy(cfg, config_dir / f"{name}.cfg")
+    else:
+        name = write_unique_vm_cfg(name, config_dir, ident)
+    (config_dir / f".{name}.cfg.staging").unlink(missing_ok=True)
 
     vm = Agent(name)
     vm.timeout_graceful = 1
@@ -834,34 +1088,63 @@ def named_vm(name, request, clean_environment, monkeypatch, tmpdir):
 
 
 @pytest.fixture
-def vm(request, clean_environment, monkeypatch, tmpdir):
+def vm(request, clean_environment, monkeypatch, tmpdir, ident):
     yield from named_vm(
-        "simplevm", request, clean_environment, monkeypatch, tmpdir
+        "simplevm", request, clean_environment, monkeypatch, tmpdir, ident
     )
 
 
 @pytest.fixture
-def vm_with_pub(request, clean_environment, monkeypatch, tmpdir):
+def static_vm(request, clean_environment, monkeypatch, tmpdir, ident):
+    """The VM with the fixed (non-dynamic) name `simplevm` and id 2345.
+
+    For the one test that needs the same VM on two hosts. Dynamic VM names and
+    ids never collide with it.
+    """
+
+    # Not covered by the token-based cleanup of the other VMs.
+    def cleanup():
+        assert_call(["pkill", "-A", "-f", rf"\bsimplevm\b"], exit_codes=[0, 1])
+        clean_rbd_images(f"{STATIC_VM_NAME}.")
+
+    cleanup()
     yield from named_vm(
-        "simplepubvm", request, clean_environment, monkeypatch, tmpdir
+        STATIC_VM_NAME,
+        request,
+        clean_environment,
+        monkeypatch,
+        tmpdir,
+        ident,
+        static=True,
+    )
+    cleanup()
+    for tuntap in TunTap.list(Mock()):
+        if tuntap.ifname.endswith("2345"):
+            cmd(f"ip l delete dev {tuntap.ifname}", Mock())
+
+
+@pytest.fixture
+def vm_with_pub(request, clean_environment, monkeypatch, tmpdir, ident):
+    yield from named_vm(
+        "simplepubvm", request, clean_environment, monkeypatch, tmpdir, ident
     )
 
 
 @pytest.fixture(autouse=True)
-def kill_vms(request, ceph_mock):
+def kill_vms(request, ceph_mock, ident):
+    """Make sure this test starts and ends without VMs of its own."""
     is_live = request.node.get_closest_marker("live")
     if not is_live:
         yield
         return
 
-    assert_call(["pkill", "-A", "-f", "supervised-qemu"], exit_codes=[0, 1])
-    assert_call(["pkill", "-A", "-f", "qemu-system-x86_64"], exit_codes=[0, 1])
+    kill_vm_processes(ident.token)
+    clean_rbd_images(ident.token)
     yield
-    assert_call(["pkill", "-A", "-f", "supervised-qemu"], exit_codes=[0, 1])
-    assert_call(["pkill", "-A", "-f", "qemu-system-x86_64"], exit_codes=[0, 1])
+    kill_vm_processes(ident.token)
 
 
-def running_fc_qemu_processes() -> list[psutil.Process]:
+def running_fc_qemu_processes(token: str) -> list[psutil.Process]:
     """Local `fc-qemu` processes, excluding our own.
 
     Matches the basename of the first two argv entries rather than using
@@ -873,7 +1156,9 @@ def running_fc_qemu_processes() -> list[psutil.Process]:
     for proc in psutil.process_iter(["cmdline"]):
         try:
             cmdline = proc.info["cmdline"] or []
-            if any(Path(arg).name == "fc-qemu" for arg in cmdline[:2]):
+            if any(Path(arg).name == "fc-qemu" for arg in cmdline[:2]) and any(
+                token in arg for arg in cmdline
+            ):
                 result.append(proc)
         except psutil.Error:  # pragma: no cover - the process went away
             continue
@@ -881,7 +1166,7 @@ def running_fc_qemu_processes() -> list[psutil.Process]:
 
 
 @pytest.fixture(autouse=True)
-def no_leftover_fc_qemu(request, kill_vms):
+def no_leftover_fc_qemu(request, kill_vms, ident):
     """Fail the test that leaves an `fc-qemu` process behind.
 
     A leaked `fc-qemu` keeps `/run/qemu.<vm>.lock` for as long as it runs -
@@ -901,13 +1186,16 @@ def no_leftover_fc_qemu(request, kill_vms):
     # through `Qemu.proc().parent()`, which is already gone in exactly the
     # situation that starts the restart loop. This runs before `kill_vms`'
     # teardown, which repeats it.
-    assert_call(["pkill", "-A", "-f", "supervised-qemu"], exit_codes=[0, 1])
+    assert_call(
+        ["pkill", "-A", "-f", f"supervised-qemu.*{ident.token}"],
+        exit_codes=[0, 1],
+    )
     # An `fc-qemu ensure` that is already running outlives the supervisor that
     # spawned it, so still give whatever is left a moment to finish on its own
     # before calling it a leak.
     timeout = TimeOut(10, interval=0.5, raise_on_timeout=False)
     while timeout.tick():
-        if not (leftover := running_fc_qemu_processes()):
+        if not (leftover := running_fc_qemu_processes(ident.token)):
             return
     for proc in leftover:
         print2(f"killing leaked fc-qemu {proc.pid}: {proc.info['cmdline']}")
@@ -974,18 +1262,25 @@ def clean_tmpdir_with_flakefinder(tmpdir, pytestconfig):
 
 
 @pytest.fixture
-def clean_environment(request):
+def clean_environment(request, ident):
     logpath = Path("/var/log/vm")
-    if list(logpath.glob("*")):
-        subprocess.run("rm /var/log/vm/*", shell=True)
+
+    def logfiles():
+        return list(logpath.glob(f"*{ident.token}*"))
+
+    def remove_logfiles():
+        for f in logfiles():
+            f.unlink(missing_ok=True)
+
+    remove_logfiles()
     yield
     print(getoutput("free"))
     print(getoutput("ps auxf"))
     print(getoutput("df -h"))
     print(getoutput("journalctl --since -30s"))
-    if list(logpath.glob("*")):
-        print(getoutput("tail -n 50 /var/log/vm/*"))
-        subprocess.run("rm /var/log/vm/*", shell=True)
+    for f in logfiles():
+        print(getoutput(f"tail -n 50 {f}"))
+    remove_logfiles()
 
     is_live = request.node.get_closest_marker("live")
     if is_live:
@@ -1097,6 +1392,8 @@ def setup_structlog():
             else:
                 raise structlog.DropEvent
 
+        for actual, canonical in util.log_aliases:
+            result = result.replace(actual, canonical)
         util.log_data.append(result)
         if log_exceptions:
             if stack:
@@ -1132,6 +1429,7 @@ def reset_structlog(setup_structlog):
     from fc.qemu import util
 
     util.log_data = []
+    util.log_aliases = []
     util.test_log_start = time.time()
     util.test_log_options = {
         "show_methods": [],
@@ -1224,7 +1522,15 @@ def pytest_collection_finish(session):
         # test runs working on machines without the Ceph roles installed.
         return
     try:
-        ceph_live_setup()
+        # Under pytest-xdist every worker runs this hook. Serialise them so
+        # that exactly one bootstraps the cluster while the others wait and
+        # then take the "/ceph already exists" shortcut.
+        with ceph_setup_lock():
+            ceph_live_setup()
+            if not hasattr(session.config, "workerinput"):
+                # Not an xdist worker: nobody else is using the cluster. (The
+                # `numprocesses` option cannot tell, workers have it unset.)
+                wipe_stale_live_state()
     except subprocess.CalledProcessError as e:
         output = e.output or e.stderr or ""
         if isinstance(output, bytes):
@@ -1238,12 +1544,72 @@ def pytest_collection_finish(session):
         )
 
 
-def pytest_collection_modifyitems(items):
+@contextlib.contextmanager
+def ceph_setup_lock(path="/tmp/fc.qemu-ceph-setup.lock"):
+    """Host-wide lock shared by all test workers."""
+    import fcntl
+
+    with open(path, "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def wipe_stale_live_state():
+    """Clean up whatever earlier (aborted) runs left behind on this host."""
+    assert_call(["pkill", "-A", "-f", "supervised-qemu"], exit_codes=[0, 1])
+    assert_call(["pkill", "-A", "-f", "qemu-system-x86_64"], exit_codes=[0, 1])
+    sysconfig.load_system_config()
+    clean_rbd_images()
+
+
+def pytest_xdist_setupnodes(config, specs):
+    # Controller side, before any worker exists. If the cluster is there
+    # already, clean it once instead of having every worker do it.
+    if Path("/ceph").exists():
+        wipe_stale_live_state()
+
+
+def pytest_addoption(parser):
+    parser.addoption(
+        "--seed",
+        type=int,
+        default=None,
+        help="Seed for the random test order (default: random, printed in "
+        "the report header).",
+    )
+
+
+def pytest_configure(config):
+    # Under xdist all workers must collect the identical item order, so the
+    # shuffle seed is chosen once by the controller and handed to the workers.
+    workerinput = getattr(config, "workerinput", None)
+    if workerinput is not None:
+        config.fcqemu_seed = workerinput["fcqemu_seed"]
+        return
+    seed = config.getoption("seed")
+    if seed is None:
+        seed = random.SystemRandom().randrange(2**32)
+    config.fcqemu_seed = seed
+
+
+def pytest_configure_node(node):
+    # pytest-xdist hook (controller side).
+    node.workerinput["fcqemu_seed"] = node.config.fcqemu_seed
+
+
+def pytest_report_header(config):
+    return f"random test order seed: {config.fcqemu_seed} (use --seed)"
+
+
+def pytest_collection_modifyitems(config, items):
     """Modifies test items in place to ensure test modules run in a given order."""
     # A few tests need to be run very very late as they track the behaviour of
     # the other tests.
     sorted_items = items.copy()
-    random.shuffle(sorted_items)
+    random.Random(config.fcqemu_seed).shuffle(sorted_items)
 
     def sort_key(item):
         if list(item.iter_markers("last")):
@@ -1265,11 +1631,18 @@ def pytest_assertrepr_compare(op, left, right):
 
 @pytest.fixture(autouse=True)
 def cleanup_tap_devices():
-    for tuntap in TunTap.list(Mock()):
+    """Remove the tap devices of the VMs of this worker (and only those)."""
+    ids = Ident.vm_ids_of_worker(worker_number())
+
+    def mine(tuntap) -> bool:
+        m = re.search(r"(\d+)$", tuntap.ifname)
+        return bool(m) and int(m.group(1)) in ids
+
+    for tuntap in filter(mine, TunTap.list(Mock())):
         cmd(f"ip l delete dev {tuntap.ifname}", Mock())
     yield
     try:
-        for tuntap in TunTap.list(Mock()):
+        for tuntap in filter(mine, TunTap.list(Mock())):
             cmd(f"ip l delete dev {tuntap.ifname}", Mock())
     except Exception:
         # Optimistic here: some tests patch out `cmd` and this may

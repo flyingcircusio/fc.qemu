@@ -1,6 +1,5 @@
 import fcntl
 import os
-import shutil
 import threading
 from pathlib import Path
 from unittest.mock import MagicMock, Mock, call
@@ -24,35 +23,33 @@ from fc.qemu.hazmat.qemu import (
     get_running_qemu_processes,
 )
 from fc.qemu.logging import NULL_LOGGER
-from tests.conftest import get_log
+from tests.conftest import get_log, vm_cmdline_matches, write_unique_vm_cfg
 
 
-def named_vm_cfg(name, monkeypatch):
-    fixtures = Path(__file__).parent / "fixtures"
-    source = fixtures / f"{name}.yaml"
+def named_vm_cfg(name, ident):
     # The Qemu prefix gets adjusted automatically in the synhetic_root
     # auto-use fixture that checks whether this is a live test or not.
-    dest = Qemu.prefix / f"etc/qemu/vm/{name}.cfg"
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy(source, dest)
-    yield name
-    a = Agent(name)
+    config_dir = Qemu.prefix / "etc/qemu/vm"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    actual_name = write_unique_vm_cfg(name, config_dir, ident)
+    yield actual_name
+    a = Agent(actual_name)
     a.system_config_template.unlink(missing_ok=True)
 
 
 @pytest.fixture
-def simplevm_cfg(monkeypatch):
-    yield from named_vm_cfg("simplevm", monkeypatch)
+def simplevm_cfg(ident):
+    yield from named_vm_cfg("simplevm", ident)
 
 
 @pytest.fixture
-def simplevm_linktype_cfg(monkeypatch):
-    yield from named_vm_cfg("simplevmlinktype", monkeypatch)
+def simplevm_linktype_cfg(ident):
+    yield from named_vm_cfg("simplevmlinktype", ident)
 
 
 @pytest.fixture
-def simplepubvm_cfg(monkeypatch):
-    yield from named_vm_cfg("simplepubvm", monkeypatch)
+def simplepubvm_cfg(ident):
+    yield from named_vm_cfg("simplepubvm", ident)
 
 
 def test_builtin_config_template(simplevm_cfg, ceph_inst):
@@ -190,7 +187,7 @@ def test_maintenance():
 
 
 @pytest.mark.live
-def test_live_count_running_qemu_processes(vm, vm_with_pub):
+def test_live_count_running_qemu_processes(vm, vm_with_pub, ident):
     ####
     # WARNING!
     # If this test ever fails with new platform or qemu versions, keep in mind
@@ -203,15 +200,25 @@ def test_live_count_running_qemu_processes(vm, vm_with_pub):
     # processes regardless of whether qemu rewrites argv[0] to its
     # absolute path (qemu 6.x) or leaves it as the bare basename
     # (qemu 10.x). PL-130990, PL-134257.
-    assert len(get_running_qemu_processes()) == 0
+    #
+    # Other tests may be running VMs at the same time, so only count the
+    # processes of this test.
+    def mine():
+        return [
+            p
+            for p in get_running_qemu_processes()
+            if vm_cmdline_matches(p, ident.token)
+        ]
+
+    assert len(mine()) == 0
     vm.start()
-    assert len(get_running_qemu_processes()) == 1
+    assert len(mine()) == 1
     vm_with_pub.start()
-    assert len(get_running_qemu_processes()) == 2
+    assert len(mine()) == 2
     vm_with_pub.stop()
-    assert len(get_running_qemu_processes()) == 1
+    assert len(mine()) == 1
     vm.stop()
-    assert len(get_running_qemu_processes()) == 0
+    assert len(mine()) == 0
 
 
 def test_ensure_lock_contention_returns_ex_tempfail(
@@ -307,13 +314,15 @@ def test_ensure_lock_contention_returns_ex_tempfail(
 
 
 def test_id_to_name(capsys, simplevm_cfg, simplepubvm_cfg):
-    assert Agent.id_to_name("2345") == 0
+    vm_id = Agent(simplevm_cfg).enc["parameters"]["id"]
+    assert Agent.id_to_name(str(vm_id)) == 0
     e = capsys.readouterr()
-    assert e.out.strip() == "simplevm"
+    assert e.out.strip() == simplevm_cfg
 
-    assert Agent.id_to_name("3456") == 0
+    vm_id = Agent(simplepubvm_cfg).enc["parameters"]["id"]
+    assert Agent.id_to_name(str(vm_id)) == 0
     e = capsys.readouterr()
-    assert e.out.strip() == "simplepubvm"
+    assert e.out.strip() == simplepubvm_cfg
 
     assert Agent.id_to_name("9999") == 1
     e = capsys.readouterr()
@@ -417,6 +426,37 @@ acquire-feature-flag-cache-lock path=...run/qemu.host.flags result=locked
 release-feature-flag-cache-lock path=...run/qemu.host.flags result=released
 """)
     assert patterns.just_cache_access == get_log()
+
+
+def test_vm_reports_feature_flags_missing_from_enc(
+    simplevm_cfg, directory_mock
+):
+    a = Agent(simplevm_cfg)
+    a.enc["parameters"].pop("vm_feature_flags", None)
+    a._update_from_enc()
+    get_log()
+
+    a.report_vm_feature_flags()
+
+    assert directory_mock.report_vm_feature_flags.call_args_list == [
+        call(a.name, ["lockv2"])
+    ]
+    assert "vm-feature-flags flags=['lockv2']" in get_log()
+
+
+def test_vm_does_not_report_feature_flags_already_in_enc(
+    simplevm_cfg, directory_mock
+):
+    a = Agent(simplevm_cfg)
+    a.enc["parameters"]["vm_feature_flags"] = ["lockv2"]
+    a._update_from_enc()
+    get_log()
+
+    a.report_vm_feature_flags()
+
+    # No RPC at all, not just no flag report.
+    assert not directory_mock.method_calls
+    assert "vm-feature-flags" not in get_log()
 
 
 def test_host_feature_flag_cache_serialises_concurrent_access():

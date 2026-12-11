@@ -133,13 +133,10 @@ class VolumeSpecification(ABC):
 
     def __init__(self, ceph: "Ceph"):
         self.ceph = ceph
-
+        self._log = ceph.log
         self.name = f"{ceph.cfg['name']}.{self.suffix}"
 
-        self.ceph.specs[self.suffix] = self
-        self.ceph.volumes.setdefault(self.suffix, None)
-
-        self._log = ceph.log
+        ceph.register_volume_spec(self)
 
     def cmd(self, cmdline: str, **args: Unpack[CmdOptions]) -> str:
         # `self.log` is a property that re-binds itself depending on whether a
@@ -389,6 +386,7 @@ class RootSpec(VolumeSpecification):
         output = self.cmd(
             f"rbd status --format json {self.volume.fullname}",
             encoding="utf-8",
+            merge_stderr=False,
         )
         migration = json.loads(output).get("migration", None)
         if not migration:
@@ -428,8 +426,10 @@ class RootSpec(VolumeSpecification):
                     reason="filesystem type != xfs",
                 )
                 return
-            with self.volume.mounted():
-                # Mount once to ensure a clean log.
+            # Mount once to ensure a clean log. Fresh clones of the same
+            # image share its UUID, which XFS refuses to mount twice: ignore
+            # it, so VMs from one image can be created at the same time.
+            with self.volume.mounted(options="nouuid,ro"):
                 pass
             self.log.info("regenerate-xfs-uuid", device=partition)
             self.cmd(f"xfs_db -x -c 'uuid generate' {partition}")
@@ -709,6 +709,8 @@ class VMLockManager:
     rados: libceph.Rados
     log: BoundLogger
 
+    _lock_created: bool = False
+
     def __init__(self, ceph: "Ceph") -> None:
         self.ceph = ceph
         self.vm_name = ceph.cfg["name"]
@@ -717,16 +719,17 @@ class VMLockManager:
         self.rados = ceph.rados
         self.log = ceph.log
 
-        self._ensure_lock_object()
-
     def _ensure_lock_object(self):
+        if self._lock_created:
+            return
         # gratuitous, idempotent
         try:
             self.rados.create_obj(
                 self.pool, self.vm_name, namespace=self.NAMESPACE
             )
+            self._lock_created = True
         except libceph.ImageExists:
-            pass
+            self._lock_created = True
 
     def lock(self) -> None:
         # The event names here are all prefixed `rados-`, because `Volume`
@@ -831,12 +834,15 @@ class Ceph:
     # objects are available to client code as long as a real Ceph volume does
     # exist.
     specs: dict[str, VolumeSpecification]
-    volumes: dict[str, Volume | None]
+
     # rados locks are the way forward, we always ensure them irrespectively of
     # the specific VM already using them
     vm_lock: VMLockManager
 
-    attach_on_enter = True
+    # Volumes and ioctxs are attached lazily: they are opened on first access
+    # of `volumes`, `ioctxs` or `opened_volumes`. This keeps `ensure` for VMs
+    # that are (and should be) offline free of Ceph round-trips. Code in this
+    # class that runs *while* attaching must use `_ioctxs`/`_volumes`.
     attached = False
 
     rados: libceph.Rados | None = None
@@ -851,11 +857,17 @@ class Ceph:
         # the original enc data
         self.enc = enc
 
-        self.ioctxs: dict[str, libceph.Ioctx] = {}
+        self._ioctxs: dict[str, libceph.Ioctx] = {}
         self.rbd = libceph.RBD()
 
         self.specs = {}
-        self.volumes = {}
+        self._volumes: dict[str, Volume | None] = {}
+
+    def register_volume_spec(self, spec: VolumeSpecification):
+        # XXX i'd prefer to assert here against adding suffixes again,
+        # but __enter__ can be called multiple times.
+        self.specs[spec.suffix] = spec
+        self._volumes.setdefault(spec.suffix, None)
 
     def __enter__(self):
         # Not sure whether it makes sense that we configure the client ID
@@ -873,35 +885,51 @@ class Ceph:
         TmpSpec(self)
         CloudInitSpec(self)
 
-        if self.attach_on_enter:
-            self.attach_volumes()
-
     def __exit__(
         self,
         exc_type: type[BaseException] | None,
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ):
-        for volume in self.opened_volumes:
+        # not using opened_volumes as that will implicitly
+        # open them, which is silly here.
+        for volume in filter(None, self._volumes.values()):
             volume.close()
-        self.volumes.clear()
-        for ioctx in self.ioctxs.values():
+        self._volumes.clear()
+        for ioctx in self._ioctxs.values():
             ioctx.close()
-        self.ioctxs.clear()
+        self._ioctxs.clear()
         self.attached = False
 
+    @property
+    def ioctxs(self) -> dict[str, libceph.Ioctx]:
+        self.attach_volumes()
+        return self._ioctxs
+
+    @property
+    def volumes(self) -> dict[str, Volume | None]:
+        self.attach_volumes()
+        return self._volumes
+
     def attach_volumes(self):
+        """Open ioctxs and volumes. Idempotent; called implicitly on access."""
         if self.attached:
             return
         assert self.rados is not None, "Ceph context manager is not active"
-        # Keep open ioctx handles to all relevant pools.
-        for pool_name in self.rados.list_pools():
-            if not valid_rbd_pool_name(pool_name):
-                continue
-            self.ioctxs[pool_name] = self.rados.open_ioctx(pool_name)
-        for spec in self.specs.values():
-            self.get_volume(spec)
+        # Mark as attached early: the lookups below go through the public
+        # properties. Roll back if anything fails.
         self.attached = True
+        try:
+            # Keep open ioctx handles to all relevant pools.
+            for pool_name in self.rados.list_pools():
+                if not valid_rbd_pool_name(pool_name):
+                    continue
+                self._ioctxs[pool_name] = self.rados.open_ioctx(pool_name)
+            for spec in self.specs.values():
+                self.get_volume(spec)
+        except BaseException:
+            self.attached = False
+            raise
 
     def start(self):
         """Perform Ceph-related tasks before starting a VM."""

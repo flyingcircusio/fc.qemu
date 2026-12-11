@@ -116,6 +116,7 @@ class CmdOptions(TypedDict, total=False):
     encoding: str
     errors: UnicodeErrorStrategy
     log_error_verbose: bool
+    merge_stderr: bool
 
 
 def cmd(
@@ -124,21 +125,35 @@ def cmd(
     encoding: str = "ascii",
     errors: UnicodeErrorStrategy = "replace",
     log_error_verbose: bool = True,
+    merge_stderr: bool = True,
 ) -> str:
-    """Execute cmdline with stdin closed to avoid questions on terminal"""
+    """Execute cmdline with stdin closed to avoid questions on terminal
+
+    Returns stdout and stderr combined. With `merge_stderr` set to `False`
+    only stdout is returned, so that warnings cannot corrupt machine readable
+    output (JSON). Stderr is still logged and is part of a
+    `CalledProcessError`'s output.
+    """
     # XXX need to implement the timeout ... this likely requires switching to
     # using asyncio with something like this: https://stackoverflow.com/a/34114767
     prefix = cmdline.split()[0]
     args = " ".join(cmdline.split()[1:])
     log.debug(prefix, args=args)
     # unique tracer to allow the logger to only show output_line and output once
-    with open("/dev/null") as null:
+    with (
+        open("/dev/null") as null,
+        # A file instead of a pipe: we read stdout until it closes, so a
+        # command filling up a stderr pipe meanwhile would block forever.
+        tempfile.TemporaryFile(
+            "w+", encoding=encoding, errors=errors
+        ) as stderr_file,
+    ):
         proc = subprocess.Popen(
             cmdline,
             shell=True,
             stdin=null,
             stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            stderr=stderr_file if not merge_stderr else subprocess.STDOUT,
             encoding=encoding,
             errors=errors,
         )
@@ -157,11 +172,17 @@ def cmd(
                 stdout += line
             else:
                 break
-    returncode = proc.wait()
+        returncode = proc.wait()
+        stderr = ""
+        stderr_file.seek(0)
+        for line in stderr_file:
+            log.debug(os.path.basename(prefix), output_line=line)
+            stderr += line
     # Keep this here for compatibility with tests
     output = stdout.strip()
     log.debug(prefix, returncode=returncode)
     if returncode:
+        output = (stdout + stderr).strip()
         if log_error_verbose:
             log.warning(prefix, output=output)
         else:
@@ -284,5 +305,5 @@ def generate_cloudinit_ssh_keyfile(
 def model_from_json_cmd[T: BaseModel](
     model: type[T], *args: Any, **kw: Any
 ) -> T:
-    output = cmd(*args, **kw)
+    output = cmd(*args, merge_stderr=False, **kw)
     return model.model_validate_json(output)

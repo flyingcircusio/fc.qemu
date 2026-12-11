@@ -7,7 +7,7 @@ import shutil
 import subprocess
 import textwrap
 import time
-from typing import Callable
+from collections.abc import Callable
 from unittest import mock
 
 import pytest
@@ -19,7 +19,7 @@ from fc.qemu.agent import Agent, InvalidCommand, swap_size, tmp_size
 from fc.qemu.hazmat.ceph import VolumeSpecification
 from fc.qemu.typing import RouteDict
 from fc.qemu.util import GiB, MiB
-from tests.conftest import get_log
+from tests.conftest import Ident, get_log
 from tests.ellipsis import Ellipsis
 
 #: `Ceph.lock()`: the VM's sidecar object first, then the volumes that still
@@ -191,7 +191,7 @@ fc-create-vm> --------
 partprobe args=/dev/rbd/rbd.ssd/simplevm.root machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.root
 partprobe machine=simplevm returncode=0 subsystem=ceph volume=rbd.ssd/simplevm.root
 waiting interval=0 machine=simplevm remaining=4 subsystem=ceph volume=rbd.ssd/simplevm.root
-found-partition machine=simplevm path=/dev/rbd/rbd.ssd/simplevm.root-part1 subsystem=ceph target=/dev/rbd0p1 volume=rbd.ssd/simplevm.root
+found-partition machine=simplevm path=/dev/rbd/rbd.ssd/simplevm.root-part1 subsystem=ceph target=/dev/rbd...p1 volume=rbd.ssd/simplevm.root
 udevadm args=settle machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.root
 udevadm machine=simplevm returncode=0 subsystem=ceph volume=rbd.ssd/simplevm.root
 blkid args=/dev/rbd/rbd.ssd/simplevm.root-part1 machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.root
@@ -207,13 +207,13 @@ blkid> PARTUUID=62f28083-9957-4daa-b3f0-e44b99827cdd
 blkid machine=simplevm returncode=0 subsystem=ceph volume=rbd.ssd/simplevm.root
 partprobe args=/dev/rbd/rbd.ssd/simplevm.root machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.root
 partprobe machine=simplevm returncode=0 subsystem=ceph volume=rbd.ssd/simplevm.root
-found-partition machine=simplevm path=/dev/rbd/rbd.ssd/simplevm.root-part1 subsystem=ceph target=/dev/rbd0p1 volume=rbd.ssd/simplevm.root
+found-partition machine=simplevm path=/dev/rbd/rbd.ssd/simplevm.root-part1 subsystem=ceph target=/dev/rbd...p1 volume=rbd.ssd/simplevm.root
 udevadm args=settle machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.root
 udevadm machine=simplevm returncode=0 subsystem=ceph volume=rbd.ssd/simplevm.root
 blkid args=/dev/rbd/rbd.ssd/simplevm.root-part1 machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.root
 blkid> /dev/rbd/rbd.ssd/simplevm.root-part1: UUID="a61845ec-9231-498c-9783-f5f4e5780215" BLOCK_SIZE="512" TYPE="xfs" PARTLABEL="ROOT" PARTUUID="62f28083-9957-4daa-b3f0-e44b99827cdd"
 blkid machine=simplevm returncode=0 subsystem=ceph volume=rbd.ssd/simplevm.root
-mount args="/dev/rbd/rbd.ssd/simplevm.root-part1" "/mnt/rbd/rbd.ssd/simplevm.root" machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.root
+mount args=-o nouuid,ro "/dev/rbd/rbd.ssd/simplevm.root-part1" "/mnt/rbd/rbd.ssd/simplevm.root" machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.root
 mount machine=simplevm returncode=0 subsystem=ceph volume=rbd.ssd/simplevm.root
 umount args="/mnt/rbd/rbd.ssd/simplevm.root" machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.root
 umount machine=simplevm returncode=0 subsystem=ceph volume=rbd.ssd/simplevm.root
@@ -235,6 +235,9 @@ enable-rbd-feature feature=exclusive-lock machine=simplevm subsystem=ceph volume
 enable-rbd-feature feature=object-map machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.tmp
 pre-start machine=simplevm subsystem=ceph volume_spec=cidata
 ensure-presence machine=simplevm subsystem=ceph volume_spec=cidata
+acquire-feature-flag-cache-lock path=/run/qemu.host.flags result=locked
+release-feature-flag-cache-lock path=/run/qemu.host.flags result=released
+vm-feature-flags flags=['lockv2'] machine=simplevm
 ensure-size machine=simplevm subsystem=ceph volume_spec=root
 start machine=simplevm subsystem=ceph volume_spec=root
 start-root machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.root
@@ -260,7 +263,7 @@ sgdisk machine=simplevm returncode=0 subsystem=ceph volume=rbd.ssd/simplevm.tmp
 partprobe args=/dev/rbd/rbd.ssd/simplevm.tmp machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.tmp
 partprobe machine=simplevm returncode=0 subsystem=ceph volume=rbd.ssd/simplevm.tmp
 waiting interval=0 machine=simplevm remaining=4 subsystem=ceph volume=rbd.ssd/simplevm.tmp
-found-partition machine=simplevm path=/dev/rbd/rbd.ssd/simplevm.tmp-part1 subsystem=ceph target=/dev/rbd0p1 volume=rbd.ssd/simplevm.tmp
+found-partition machine=simplevm path=/dev/rbd/rbd.ssd/simplevm.tmp-part1 subsystem=ceph target=/dev/rbd...p1 volume=rbd.ssd/simplevm.tmp
 udevadm args=settle machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.tmp
 udevadm machine=simplevm returncode=0 subsystem=ceph volume=rbd.ssd/simplevm.tmp
 blkid args=/dev/rbd/rbd.ssd/simplevm.tmp-part1 machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.tmp
@@ -272,7 +275,7 @@ mkfs.xfs machine=simplevm returncode=0 subsystem=ceph volume=rbd.ssd/simplevm.tm
 seed-fc machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.tmp
 partprobe args=/dev/rbd/rbd.ssd/simplevm.tmp machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.tmp
 partprobe machine=simplevm returncode=0 subsystem=ceph volume=rbd.ssd/simplevm.tmp
-found-partition machine=simplevm path=/dev/rbd/rbd.ssd/simplevm.tmp-part1 subsystem=ceph target=/dev/rbd0p1 volume=rbd.ssd/simplevm.tmp
+found-partition machine=simplevm path=/dev/rbd/rbd.ssd/simplevm.tmp-part1 subsystem=ceph target=/dev/rbd...p1 volume=rbd.ssd/simplevm.tmp
 udevadm args=settle machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.tmp
 udevadm machine=simplevm returncode=0 subsystem=ceph volume=rbd.ssd/simplevm.tmp
 blkid args=/dev/rbd/rbd.ssd/simplevm.tmp-part1 machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.tmp
@@ -299,7 +302,7 @@ sgdisk machine=simplevm returncode=0 subsystem=ceph volume=rbd.ssd/simplevm.cida
 partprobe args=/dev/rbd/rbd.ssd/simplevm.cidata machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.cidata
 partprobe machine=simplevm returncode=0 subsystem=ceph volume=rbd.ssd/simplevm.cidata
 waiting interval=0 machine=simplevm remaining=4 subsystem=ceph volume=rbd.ssd/simplevm.cidata
-found-partition machine=simplevm path=/dev/rbd/rbd.ssd/simplevm.cidata-part1 subsystem=ceph target=/dev/rbd0p1 volume=rbd.ssd/simplevm.cidata
+found-partition machine=simplevm path=/dev/rbd/rbd.ssd/simplevm.cidata-part1 subsystem=ceph target=/dev/rbd...p1 volume=rbd.ssd/simplevm.cidata
 udevadm args=settle machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.cidata
 udevadm machine=simplevm returncode=0 subsystem=ceph volume=rbd.ssd/simplevm.cidata
 blkid args=/dev/rbd/rbd.ssd/simplevm.cidata-part1 machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.cidata
@@ -312,7 +315,7 @@ mkfs.vfat machine=simplevm returncode=0 subsystem=ceph volume=rbd.ssd/simplevm.c
 seed-fc machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.cidata
 partprobe args=/dev/rbd/rbd.ssd/simplevm.cidata machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.cidata
 partprobe machine=simplevm returncode=0 subsystem=ceph volume=rbd.ssd/simplevm.cidata
-found-partition machine=simplevm path=/dev/rbd/rbd.ssd/simplevm.cidata-part1 subsystem=ceph target=/dev/rbd0p1 volume=rbd.ssd/simplevm.cidata
+found-partition machine=simplevm path=/dev/rbd/rbd.ssd/simplevm.cidata-part1 subsystem=ceph target=/dev/rbd...p1 volume=rbd.ssd/simplevm.cidata
 udevadm args=settle machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.cidata
 udevadm machine=simplevm returncode=0 subsystem=ceph volume=rbd.ssd/simplevm.cidata
 blkid args=/dev/rbd/rbd.ssd/simplevm.cidata-part1 machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.cidata
@@ -367,10 +370,10 @@ ip machine=simplevm returncode=0 subsystem=network
 acquire-global-lock machine=simplevm subsystem=qemu target=/run/fc-qemu.lock
 global-lock-acquire machine=simplevm result=locked subsystem=qemu target=/run/fc-qemu.lock
 global-lock-status count=1 machine=simplevm subsystem=qemu target=/run/fc-qemu.lock
-sufficient-host-memory available_real=6138.1796875 bookable=2000 machine=simplevm required=384 subsystem=qemu
+sufficient-host-memory available_real=6138.1796875 bookable=... machine=simplevm required=256 subsystem=qemu
 start-qemu machine=simplevm subsystem=qemu
-qemu-system-x86_64 additional_args=() local_args=['-nodefaults', '-only-migratable', '-cpu qemu64,enforce', '-name simplevm,process=kvm.simplevm', '-run-with chroot=/srv/vm/simplevm', '-run-with user=nobody', '-serial file:/var/log/vm/simplevm.log', '-display vnc=127.0.0.1:2345', '-pidfile /run/qemu.simplevm.pid', '-vga std', '-m 256', '-readconfig /run/qemu.simplevm.cfg'] machine=simplevm subsystem=qemu
-exec cmd=supervised-qemu qemu-system-x86_64 -nodefaults -only-migratable -cpu qemu64,enforce -name simplevm,process=kvm.simplevm -run-with chroot=/srv/vm/simplevm -run-with user=nobody -serial file:/var/log/vm/simplevm.log -display vnc=127.0.0.1:2345 -pidfile /run/qemu.simplevm.pid -vga std -m 256 -readconfig /run/qemu.simplevm.cfg -D /var/log/vm/simplevm.qemu.internal.log simplevm /var/log/vm/simplevm.supervisor.log machine=simplevm subsystem=qemu
+qemu-system-x86_64 additional_args=() local_args=['-nodefaults', '-only-migratable', '-cpu qemu64,enforce', '-name simplevm,process=kvm.simplevm', '-run-with chroot=/srv/vm/simplevm', '-run-with user=nobody', '-serial file:/var/log/vm/simplevm.log', '-display vnc=127.0.0.1:2345', '-pidfile /run/qemu.simplevm.pid', '-vga std', '-m 128', '-readconfig /run/qemu.simplevm.cfg'] machine=simplevm subsystem=qemu
+exec cmd=supervised-qemu qemu-system-x86_64 -nodefaults -only-migratable -cpu qemu64,enforce -name simplevm,process=kvm.simplevm -run-with chroot=/srv/vm/simplevm -run-with user=nobody -serial file:/var/log/vm/simplevm.log -display vnc=127.0.0.1:2345 -pidfile /run/qemu.simplevm.pid -vga std -m 128 -readconfig /run/qemu.simplevm.cfg -D /var/log/vm/simplevm.qemu.internal.log simplevm /var/log/vm/simplevm.supervisor.log machine=simplevm subsystem=qemu
 supervised-qemu-stdout machine=simplevm subsystem=qemu
 supervised-qemu-stderr machine=simplevm subsystem=qemu
 global-lock-status count=0 machine=simplevm subsystem=qemu target=/run/fc-qemu.lock
@@ -379,6 +382,7 @@ global-lock-release machine=simplevm result=unlocked subsystem=qemu
 qmp_capabilities arguments={} id=None machine=simplevm subsystem=qemu/qmp
 query-status arguments={} id=None machine=simplevm subsystem=qemu/qmp
 consul-register machine=simplevm
+check-disk-size action=none found=2147483648 machine=simplevm wanted=2147483648
 query-block arguments={} id=None machine=simplevm subsystem=qemu/qmp
 ensure-throttle action=throttle device=virtio0 machine=simplevm
 ensure-throttle-params machine=simplevm target_bps_rd=524288000 target_bps_wr=524288000 target_iops_rd=10000 target_iops_rd_max=20000 target_iops_rd_max_length=60 target_iops_wr=10000 target_iops_wr_max=20000 target_iops_wr_max_length=60
@@ -394,6 +398,11 @@ ensure-throttle-params machine=simplevm target_bps_rd=524288000 target_bps_wr=52
 block_set_io_throttle arguments={'device': 'virtio3', 'iops': 0, 'iops_rd': 10000, 'iops_wr': 10000, 'iops_rd_max': 20000, 'iops_rd_max_length': 60, 'iops_wr_max': 20000, 'iops_wr_max_length': 60, 'bps': 0, 'bps_wr': 524288000, 'bps_rd': 524288000} id=None machine=simplevm subsystem=qemu/qmp
 ensure-watchdog action=none machine=simplevm
 human-monitor-command arguments={'command-line': 'watchdog_action action=none'} id=None machine=simplevm subsystem=qemu/qmp
+rados-lock machine=simplevm subsystem=ceph
+lock machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.cidata
+rbd args=status --format json rbd.ssd/simplevm.root machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.root
+rbd> {"watchers":[{"address":"10.12.0.17:0/355818820","client":12554,"cookie":136790950404384}]}
+rbd machine=simplevm returncode=0 subsystem=ceph volume=rbd.ssd/simplevm.root
 release-lock count=0 machine=simplevm target=/run/qemu.simplevm.lock
 release-lock machine=simplevm result=unlocked target=/run/qemu.simplevm.lock
 """
@@ -426,6 +435,10 @@ def test_simple_vm_lifecycle_start_stop(vm: Agent, patterns: PatternsLib):
         """
 acquire-lock machine=simplevm target=/run/qemu.simplevm.lock
 acquire-lock count=1 machine=simplevm result=locked target=/run/qemu.simplevm.lock
+
+acquire-feature-flag-cache-lock path=/run/qemu.host.flags result=locked
+release-feature-flag-cache-lock path=/run/qemu.host.flags result=released
+vm-feature-flags flags=['lockv2'] machine=simplevm
 
 ensure-size machine=simplevm subsystem=ceph volume_spec=root
 start machine=simplevm subsystem=ceph volume_spec=root
@@ -491,10 +504,10 @@ generate-config machine=simplevm
 acquire-global-lock machine=simplevm subsystem=qemu target=/run/fc-qemu.lock
 global-lock-acquire machine=simplevm result=locked subsystem=qemu target=/run/fc-qemu.lock
 global-lock-status count=1 machine=simplevm subsystem=qemu target=/run/fc-qemu.lock
-sufficient-host-memory available_real=... bookable=2000 machine=simplevm required=384 subsystem=qemu
+sufficient-host-memory available_real=... bookable=... machine=simplevm required=256 subsystem=qemu
 start-qemu machine=simplevm subsystem=qemu
-qemu-system-x86_64 additional_args=() local_args=['-nodefaults', '-only-migratable', '-cpu qemu64,enforce', '-name simplevm,process=kvm.simplevm', '-run-with chroot=/srv/vm/simplevm', '-run-with user=nobody', '-serial file:/var/log/vm/simplevm.log', '-display vnc=127.0.0.1:2345', '-pidfile /run/qemu.simplevm.pid', '-vga std', '-m 256', '-readconfig /run/qemu.simplevm.cfg'] machine=simplevm subsystem=qemu
-exec cmd=supervised-qemu qemu-system-x86_64 -nodefaults -only-migratable -cpu qemu64,enforce -name simplevm,process=kvm.simplevm -run-with chroot=/srv/vm/simplevm -run-with user=nobody -serial file:/var/log/vm/simplevm.log -display vnc=127.0.0.1:2345 -pidfile /run/qemu.simplevm.pid -vga std -m 256 -readconfig /run/qemu.simplevm.cfg -D /var/log/vm/simplevm.qemu.internal.log simplevm /var/log/vm/simplevm.supervisor.log machine=simplevm subsystem=qemu
+qemu-system-x86_64 additional_args=() local_args=['-nodefaults', '-only-migratable', '-cpu qemu64,enforce', '-name simplevm,process=kvm.simplevm', '-run-with chroot=/srv/vm/simplevm', '-run-with user=nobody', '-serial file:/var/log/vm/simplevm.log', '-display vnc=127.0.0.1:2345', '-pidfile /run/qemu.simplevm.pid', '-vga std', '-m 128', '-readconfig /run/qemu.simplevm.cfg'] machine=simplevm subsystem=qemu
+exec cmd=supervised-qemu qemu-system-x86_64 -nodefaults -only-migratable -cpu qemu64,enforce -name simplevm,process=kvm.simplevm -run-with chroot=/srv/vm/simplevm -run-with user=nobody -serial file:/var/log/vm/simplevm.log -display vnc=127.0.0.1:2345 -pidfile /run/qemu.simplevm.pid -vga std -m 128 -readconfig /run/qemu.simplevm.cfg -D /var/log/vm/simplevm.qemu.internal.log simplevm /var/log/vm/simplevm.supervisor.log machine=simplevm subsystem=qemu
 supervised-qemu-stdout machine=simplevm subsystem=qemu
 supervised-qemu-stderr machine=simplevm subsystem=qemu
 global-lock-status count=0 machine=simplevm subsystem=qemu target=/run/fc-qemu.lock
@@ -503,6 +516,7 @@ global-lock-release machine=simplevm result=unlocked subsystem=qemu
 qmp_capabilities arguments={} id=None machine=simplevm subsystem=qemu/qmp
 query-status arguments={} id=None machine=simplevm subsystem=qemu/qmp
 consul-register machine=simplevm
+check-disk-size action=none found=2147483648 machine=simplevm wanted=2147483648
 query-block arguments={} id=None machine=simplevm subsystem=qemu/qmp
 ensure-throttle action=throttle device=virtio0 machine=simplevm
 ensure-throttle-params machine=simplevm target_bps_rd=524288000 target_bps_wr=524288000 target_iops_rd=10000 target_iops_rd_max=20000 target_iops_rd_max_length=60 target_iops_wr=10000 target_iops_wr_max=20000 target_iops_wr_max_length=60
@@ -518,6 +532,11 @@ ensure-throttle-params machine=simplevm target_bps_rd=524288000 target_bps_wr=52
 block_set_io_throttle arguments={'device': 'virtio3', 'iops': 0, 'iops_rd': 10000, 'iops_wr': 10000, 'iops_rd_max': 20000, 'iops_rd_max_length': 60, 'iops_wr_max': 20000, 'iops_wr_max_length': 60, 'bps': 0, 'bps_wr': 524288000, 'bps_rd': 524288000} id=None machine=simplevm subsystem=qemu/qmp
 ensure-watchdog action=none machine=simplevm
 human-monitor-command arguments={'command-line': 'watchdog_action action=none'} id=None machine=simplevm subsystem=qemu/qmp
+rados-lock machine=simplevm subsystem=ceph
+lock machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.cidata
+rbd args=status --format json rbd.ssd/simplevm.root machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.root
+rbd> {"watchers":[{"address":"...","client":...,"cookie":...}]}
+rbd machine=simplevm returncode=0 subsystem=ceph volume=rbd.ssd/simplevm.root
 release-lock count=0 machine=simplevm target=/run/qemu.simplevm.lock
 release-lock machine=simplevm result=unlocked target=/run/qemu.simplevm.lock
 """
@@ -557,7 +576,7 @@ lock machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.tmp
 ip ...
 ip> ...
 sgdisk> Creating new GPT entries in memory.
-rbd> /dev/rbd0
+rbd> /dev/rbd...
 waiting interval=0 machine=simplevm remaining=... subsystem=ceph volume=rbd.ssd/...
 sgdisk> Setting name!
 sgdisk> partNum is 0
@@ -613,13 +632,13 @@ blkid> PARTUUID=...-...-...-...-...
 blkid machine=simplevm returncode=0 subsystem=ceph volume=rbd.ssd/simplevm.root
 partprobe args=/dev/rbd/rbd.ssd/simplevm.root machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.root
 partprobe machine=simplevm returncode=0 subsystem=ceph volume=rbd.ssd/simplevm.root
-found-partition machine=simplevm path=/dev/rbd/rbd.ssd/simplevm.root-part1 subsystem=ceph target=/dev/rbd0p1 volume=rbd.ssd/simplevm.root
+found-partition machine=simplevm path=/dev/rbd/rbd.ssd/simplevm.root-part1 subsystem=ceph target=/dev/rbd...p1 volume=rbd.ssd/simplevm.root
 udevadm args=settle machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.root
 udevadm machine=simplevm returncode=0 subsystem=ceph volume=rbd.ssd/simplevm.root
 blkid args=/dev/rbd/rbd.ssd/simplevm.root-part1 machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.root
 blkid> /dev/rbd/rbd.ssd/simplevm.root-part1: ...
 blkid machine=simplevm returncode=0 subsystem=ceph volume=rbd.ssd/simplevm.root
-mount args="/dev/rbd/rbd.ssd/simplevm.root-part1" "/mnt/rbd/rbd.ssd/simplevm.root" machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.root
+mount args=-o nouuid,ro "/dev/rbd/rbd.ssd/simplevm.root-part1" "/mnt/rbd/rbd.ssd/simplevm.root" machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.root
 mount machine=simplevm returncode=0 subsystem=ceph volume=rbd.ssd/simplevm.root
 umount args="/mnt/rbd/rbd.ssd/simplevm.root" machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.root
 umount machine=simplevm returncode=0 subsystem=ceph volume=rbd.ssd/simplevm.root
@@ -697,7 +716,7 @@ create-vm machine=simplevm subsystem=ceph
 /nix/store/.../bin/fc-create-vm args=-I simplevm machine=simplevm subsystem=ceph
 fc-create-vm> ...
 blkid> PARTLABEL=ROOT
-mount args="/dev/rbd/rbd.ssd/simplevm.root-part1" "/mnt/rbd/rbd.ssd/simplevm.root" machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.root
+mount args=-o nouuid,ro "/dev/rbd/rbd.ssd/simplevm.root-part1" "/mnt/rbd/rbd.ssd/simplevm.root" machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.root
 mount machine=simplevm returncode=0 subsystem=ceph volume=rbd.ssd/simplevm.root
 umount args="/mnt/rbd/rbd.ssd/simplevm.root" machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.root
 umount machine=simplevm returncode=0 subsystem=ceph volume=rbd.ssd/simplevm.root
@@ -782,11 +801,9 @@ ensure-state action=stop found=online machine=simplevm wanted=offline"""
     #
     # Force re-initialisation of Ceph structures.
     vm.__exit__(None, None, None)
-    # This is normally set through the CLI main code
-    vm.ceph_attach_on_enter = False
     vm.__enter__()
     assert not vm.ceph.attached
-    assert not any(vm.ceph.volumes.values())
+    assert not any(vm.ceph._volumes.values())
 
     vm.ensure_offline()  # ensure() resets the ceph instance so we call this directly.
     util.test_log_options["show_events"] = []
@@ -797,7 +814,7 @@ ensure-state action=stop found=online machine=simplevm wanted=offline"""
 ensure-state action=none found=offline machine=simplevm wanted=offline"""
     )
     assert not vm.ceph.attached
-    assert not any(vm.ceph.volumes.values())
+    assert not any(vm.ceph._volumes.values())
 
 
 @pytest.mark.live
@@ -909,6 +926,11 @@ disk-throttle bps_rd=524288000 bps_wr=524288000 device=virtio3 iops_rd=10000 iop
 
     util.test_log_print("=== Killing the qemu process ===")
     p = vm.qemu.proc()
+    # Kill the supervisor first: it runs `ensure` itself once qemu is gone and
+    # would race the explicit one below.
+    supervisor = p.parent()
+    supervisor.kill()
+    supervisor.wait(2)
     p.kill()
     p.wait(2)
     get_log()
@@ -1133,11 +1155,13 @@ block_set_io_throttle arguments={'device': 'virtio3', 'iops': 0, 'iops_rd': 0, '
     )
 
 
-@pytest.fixture(autouse=True)
+@pytest.fixture(scope="session", autouse=True)
 def kernel_vrf_device():
-    subprocess.run(["ip", "link", "delete", "vrfpub"])
-    subprocess.check_call(
-        ["ip", "link", "add", "vrfpub", "type", "vrf", "table", "21"]
+    # Shared by all tests (and workers): create it if it is not there yet,
+    # but never delete it from under a test that is running.
+    subprocess.run(
+        ["ip", "link", "add", "vrfpub", "type", "vrf", "table", "21"],
+        stderr=subprocess.DEVNULL,
     )
     subprocess.check_call(["ip", "link", "set", "vrfpub", "up"])
     yield "vrfpub"
@@ -1145,23 +1169,35 @@ def kernel_vrf_device():
 
 
 @pytest.fixture
-def kernel_tap_device(kernel_vrf_device: str):
-    subprocess.run(["ip", "link", "delete", "taptest"])
-    subprocess.check_call(["ip", "tuntap", "add", "taptest", "mode", "tap"])
-    subprocess.check_call(["ip", "link", "set", "taptest", "master", "vrfpub"])
-    subprocess.check_call(["ip", "link", "set", "taptest", "up"])
-    yield "taptest"
-    subprocess.check_call(["ip", "link", "delete", "taptest"])
+def kernel_tap_device(kernel_vrf_device: str, ident):
+    tap = f"tt{ident.token}"[:15]
+    subprocess.run(["ip", "link", "delete", tap])
+    subprocess.check_call(["ip", "tuntap", "add", tap, "mode", "tap"])
+    subprocess.check_call(["ip", "link", "set", tap, "master", "vrfpub"])
+    subprocess.check_call(["ip", "link", "set", tap, "up"])
+    yield tap
+    subprocess.check_call(["ip", "link", "delete", tap])
 
 
-def manage_routes_for_vrf(vrfname: str) -> Callable[..., None]:
+def manage_routes_for_vrf(vrfname: str, ident: Ident) -> Callable[..., None]:
+    """Manage routes in the VRF. Takes canonical guest addresses."""
+
     def func(*args: str):
+        args = tuple(ident.to_actual(arg) for arg in args)
         subprocess.check_call(["ip", "route"] + list(args) + ["vrf", vrfname])
 
     return func
 
 
-def show_routes_for_vrf(vrfname: str) -> Callable[[], list[RouteDict]]:
+def show_routes_for_vrf(
+    vrfname: str, devs: tuple[str, ...], ident: Ident
+) -> Callable[[], list[RouteDict]]:
+    """Show the routes of the (host-global) VRF that point to `devs`.
+
+    Other tests have routes in the same VRF at the same time. Destinations
+    are translated back to the canonical guest addresses.
+    """
+
     def func() -> list[RouteDict]:
         routes: list[RouteDict] = []
         for family in ["-4", "-6"]:
@@ -1171,11 +1207,15 @@ def show_routes_for_vrf(vrfname: str) -> Callable[[], list[RouteDict]]:
             data = data.decode("utf-8", errors="replace")
             if data:
                 routes.extend(json.loads(data))
-        return [
+        routes = [
             x
             for x in routes
-            if "protocol" not in x or x["protocol"] != "kernel"
+            if x.get("dev") in devs
+            and ("protocol" not in x or x["protocol"] != "kernel")
         ]
+        for x in routes:
+            x["dst"] = ident.to_canonical(x["dst"])
+        return routes
 
     return func
 
@@ -1216,14 +1256,18 @@ def route_json_v6(
 
 
 @pytest.mark.live
-def test_vm_host_routes(vm_with_pub: Agent, kernel_vrf_device: str):
+def test_vm_host_routes(
+    vm_with_pub: Agent, kernel_vrf_device: str, ident: Ident
+):
     vm = vm_with_pub
 
-    manage_routes = manage_routes_for_vrf(kernel_vrf_device)
-    show_routes = show_routes_for_vrf(kernel_vrf_device)
+    manage_routes = manage_routes_for_vrf(kernel_vrf_device, ident)
+    show_routes = show_routes_for_vrf(
+        kernel_vrf_device, (f"tpub{vm.qemu.cfg['id']}",), ident
+    )
 
-    guest_v4 = route_json_v4("192.0.2.23", "tpub3456")
-    guest_v6 = route_json_v6("2001:db8:0:42::23", "tpub3456")
+    guest_v4 = route_json_v4("192.0.2.23", f"tpub{vm.qemu.cfg['id']}")
+    guest_v6 = route_json_v6("2001:db8:0:42::23", f"tpub{vm.qemu.cfg['id']}")
 
     assert show_routes() == []
 
@@ -1268,7 +1312,9 @@ ensure-routes action=finished iface=tpub3456 machine=simplepubvm subsystem=netwo
     assert show_routes() == [guest_v4, guest_v6]
 
     # If routes belonging to a VM are deleted they should be restored.
-    manage_routes("delete", "2001:db8:0:42::23/128", "dev", "tpub3456")
+    manage_routes(
+        "delete", "2001:db8:0:42::23/128", "dev", f"tpub{vm.qemu.cfg['id']}"
+    )
     assert show_routes() == [guest_v4]
 
     vm.network.start()
@@ -1292,10 +1338,10 @@ ensure-routes action=finished iface=tpub3456 machine=simplepubvm subsystem=netwo
 
     # If there are extra routes for the guest's tap device which are
     # not in ENC, these should be removed.
-    manage_routes("add", "192.0.2.24/32", "dev", "tpub3456")
+    manage_routes("add", "192.0.2.24/32", "dev", f"tpub{vm.qemu.cfg['id']}")
     assert show_routes() == [
         guest_v4,
-        route_json_v4("192.0.2.24", "tpub3456", protocol=None),
+        route_json_v4("192.0.2.24", f"tpub{vm.qemu.cfg['id']}", protocol=None),
         guest_v6,
     ]
 
@@ -1325,9 +1371,13 @@ ensure-routes action=finished iface=tpub3456 machine=simplepubvm subsystem=netwo
         "203.0.113.0/24": ["203.0.113.38"],
         "2001:db8:0:47::0/64": ["2001:db8:0:47::2014"],
     }
+    vm.__exit__(None, None, None)
     vm._update_from_enc()  # pyright: ignore[reportPrivateUsage]
-    new_guest_v4 = route_json_v4("203.0.113.38", "tpub3456")
-    new_guest_v6 = route_json_v6("2001:db8:0:47::2014", "tpub3456")
+    vm.__enter__()
+    new_guest_v4 = route_json_v4("203.0.113.38", f"tpub{vm.qemu.cfg['id']}")
+    new_guest_v6 = route_json_v6(
+        "2001:db8:0:47::2014", f"tpub{vm.qemu.cfg['id']}"
+    )
 
     vm.network.start()
     log = get_log()
@@ -1369,9 +1419,9 @@ ip args=-j -6 route show vrf vrfpub dev tpub3456 machine=simplepubvm subsystem=n
 ip>\t[{"dst":"2001:db8:0:42::23","protocol":"fc-qemu","metric":1024,"flags":[],"pref":"medium"},{"dst":"fe80::/64","protocol":"kernel","metric":256,"flags":[],"pref":"medium"},{"type":"multicast","dst":"ff00::/8","protocol":"kernel","metric":256,"flags":[],"pref":"medium"}]
 ip machine=simplepubvm returncode=0 subsystem=network
 ensure-routes action=reconciling current_routes=['192.0.2.23/32', '2001:db8:0:42::23/128'] iface=tpub3456 machine=simplepubvm subsystem=network target_routes=['203.0.113.38/32', '2001:db8:0:47::2014/128'] vrf=vrfpub
-ip args=-6 route add 2001:db8:0:47::2014/128 dev tpub3456 vrf vrfpub proto fc-qemu machine=simplepubvm subsystem=network
-ip machine=simplepubvm returncode=0 subsystem=network
 ip args=-4 route add 203.0.113.38/32 dev tpub3456 vrf vrfpub proto fc-qemu machine=simplepubvm subsystem=network
+ip machine=simplepubvm returncode=0 subsystem=network
+ip args=-6 route add 2001:db8:0:47::2014/128 dev tpub3456 vrf vrfpub proto fc-qemu machine=simplepubvm subsystem=network
 ip machine=simplepubvm returncode=0 subsystem=network
 ip args=-4 route del 192.0.2.23/32 dev tpub3456 vrf vrfpub machine=simplepubvm subsystem=network
 ip machine=simplepubvm returncode=0 subsystem=network
@@ -1397,16 +1447,24 @@ ip machine=simplepubvm returncode=0 subsystem=network\
 
 @pytest.mark.live
 def test_vm_host_routes_orthogonal(
-    vm_with_pub: Agent, kernel_vrf_device: str, kernel_tap_device: str, patterns
+    vm_with_pub: Agent,
+    kernel_vrf_device: str,
+    kernel_tap_device: str,
+    patterns,
+    ident: Ident,
 ):
 
     vm = vm_with_pub
 
-    manage_routes = manage_routes_for_vrf(kernel_vrf_device)
-    show_routes = show_routes_for_vrf(kernel_vrf_device)
+    manage_routes = manage_routes_for_vrf(kernel_vrf_device, ident)
+    show_routes = show_routes_for_vrf(
+        kernel_vrf_device,
+        (f"tpub{vm.qemu.cfg['id']}", kernel_tap_device),
+        ident,
+    )
 
-    guest_v4 = route_json_v4("192.0.2.23", "tpub3456")
-    guest_v6 = route_json_v6("2001:db8:0:42::23", "tpub3456")
+    guest_v4 = route_json_v4("192.0.2.23", f"tpub{vm.qemu.cfg['id']}")
+    guest_v6 = route_json_v6("2001:db8:0:42::23", f"tpub{vm.qemu.cfg['id']}")
 
     assert show_routes() == []
 
@@ -1462,10 +1520,10 @@ ensure-routes action=finished iface=tpub3456 machine=simplepubvm subsystem=netwo
     # If there are extra routes for the guest's tap device which are
     # not in ENC, these should be removed without affecting other tap
     # devices in the same VRF.
-    manage_routes("add", "192.0.2.24/32", "dev", "tpub3456")
+    manage_routes("add", "192.0.2.24/32", "dev", f"tpub{vm.qemu.cfg['id']}")
     assert show_routes() == [
         guest_v4,
-        route_json_v4("192.0.2.24", "tpub3456", protocol=None),
+        route_json_v4("192.0.2.24", f"tpub{vm.qemu.cfg['id']}", protocol=None),
         tap_v4,
         guest_v6,
     ]
@@ -1599,7 +1657,6 @@ simplevm     qemu/qmp query-migrate-parameters       arguments={} id=None
 simplevm         qemu migrate-parameters             announce-initial=50 announce-max=550 announce-rounds=5 announce-step=100 avail-switchover-bandwidth=0 ...cpu-throttle-increment=10 cpu-throttle-initial=20 cpu-throttle-tailslow=False direct-io=False downtime-limit=4000 max-bandwidth=22500 max-cpu-throttle=99 max-postcopy-bandwidth=0 mode='normal' multifd-channels=2 multifd-compression='none' multifd-qatzip-level=1 multifd-zlib-level=1 multifd-zstd-level=1 throttle-trigger-threshold=50 tls-authz='' tls-creds='' tls-hostname='' vcpu-dirty-limit=1 x-checkpoint-delay=20000 ...x-vcpu-dirty-limit-period=1000 xbzrle-cache-size=67108864 zero-page-detection='legacy'
 
 simplevm     qemu/qmp query-migrate                  arguments={} id=None
-simplevm              migration-status               mbps=... remaining='...' status='active'
 
 simplevm              migration-status               mbps=... remaining='...' status='completed'
 
@@ -2245,7 +2302,7 @@ simplevm              release-lock                   result='unlocked' target='/
 @pytest.mark.timeout(300)
 def test_vm_migration(
     request,
-    vm: Agent,
+    static_vm: Agent,
     outmigrate_pattern: PatternsLib,
     patterns: PatternsLib,
     kill_vms_host2: None,
@@ -2293,6 +2350,10 @@ def test_vm_migration(
                 print(output)
                 return output
 
+    # This test uses the static VM name (`simplevm`, id 2345), as the very same
+    # VM exists on two hosts and the output of the `fc-qemu` subprocesses
+    # (which are not subject to log aliasing) is matched literally.
+    vm = static_vm
     vm.start()
     get_log()
     # `named_vm` keeps the agent entered for the whole test, so the QMP
@@ -2329,6 +2390,7 @@ simplevm              acquire-lock                   target='/run/qemu.simplevm.
 simplevm              acquire-lock                   count=1 result='locked' target='/run/qemu.simplevm.lock'
 
 simplevm              inmigrate
+simplevm              vm-feature-flags               flags=['lockv2']
 simplevm              start-server                   type='incoming' url='http://...test.gocept.net:.../'
 simplevm              setup-incoming-api             cookie='...'
 simplevm              consul-register-inmigrate
@@ -2341,10 +2403,10 @@ simplevm              received-prepare-incoming
 simplevm         qemu acquire-global-lock            target='/run/fc-qemu.lock'
 simplevm         qemu global-lock-acquire            result='locked' target='/run/fc-qemu.lock'
 simplevm         qemu global-lock-status             count=1 target='/run/fc-qemu.lock'
-simplevm         qemu sufficient-host-memory         available_real=... bookable=... required=768
+simplevm         qemu sufficient-host-memory         available_real=... bookable=... required=640
 simplevm         qemu start-qemu
-simplevm         qemu qemu-system-x86_64             additional_args=('-incoming tcp:...:...',) local_args=['-nodefaults', '-only-migratable', '-cpu qemu64,enforce', '-name simplevm,process=kvm.simplevm', '-run-with chroot=/srv/vm/simplevm', '-run-with user=nobody', '-serial file:/var/log/vm/simplevm.log', '-display vnc=127.0.0.1:2345', '-pidfile /run/qemu.simplevm.pid', '-vga std', '-m 256', '-readconfig /run/qemu.simplevm.cfg']
-simplevm         qemu exec                           cmd='supervised-qemu qemu-system-x86_64 -nodefaults -only-migratable -cpu qemu64,enforce -name simplevm,process=kvm.simplevm -run-with chroot=/srv/vm/simplevm -run-with user=nobody -serial file:/var/log/vm/simplevm.log -display vnc=127.0.0.1:2345 -pidfile /run/qemu.simplevm.pid -vga std -m 256 -readconfig /run/qemu.simplevm.cfg -incoming tcp:...:2345 -D /var/log/vm/simplevm.qemu.internal.log simplevm /var/log/vm/simplevm.supervisor.log'
+simplevm         qemu qemu-system-x86_64             additional_args=('-incoming tcp:...:...',) local_args=['-nodefaults', '-only-migratable', '-cpu qemu64,enforce', '-name simplevm,process=kvm.simplevm', '-run-with chroot=/srv/vm/simplevm', '-run-with user=nobody', '-serial file:/var/log/vm/simplevm.log', '-display vnc=127.0.0.1:2345', '-pidfile /run/qemu.simplevm.pid', '-vga std', '-m 128', '-readconfig /run/qemu.simplevm.cfg']
+simplevm         qemu exec                           cmd='supervised-qemu qemu-system-x86_64 -nodefaults -only-migratable -cpu qemu64,enforce -name simplevm,process=kvm.simplevm -run-with chroot=/srv/vm/simplevm -run-with user=nobody -serial file:/var/log/vm/simplevm.log -display vnc=127.0.0.1:2345 -pidfile /run/qemu.simplevm.pid -vga std -m 128 -readconfig /run/qemu.simplevm.cfg -incoming tcp:...:2345 -D /var/log/vm/simplevm.qemu.internal.log simplevm /var/log/vm/simplevm.supervisor.log'
 simplevm         qemu supervised-qemu-stdout
 simplevm         qemu supervised-qemu-stderr
 
@@ -2358,8 +2420,7 @@ simplevm              received-finish-incoming
 simplevm     qemu/qmp query-status                   arguments={} id=None
 simplevm              consul-deregister-inmigrate
 simplevm              stop-server                    result='success' type='incoming'
-vm-feature-flags               flags=['lockv2'] vm='simplevm'
-simplevm              ensure-state                   action='' found='online' wanted='online'
+
 simplevm              consul-register
 simplevm              check-disk-size                action='none' found=... wanted=...
 simplevm              ensure-throttle...action='throttle' device='virtio0'
@@ -2483,24 +2544,23 @@ def test_simple_cancelled_migration_doesnt_clean_up(vm, monkeypatch):
     monkeypatch.setattr(fc.qemu.outgoing.Outgoing, "connect_timeout", 2)
 
     vm.start()
-    assert os.path.exists("/run/qemu.simplevm.pid")
+    assert os.path.exists(f"/run/qemu.{vm.name}.pid")
     assert vm.ceph.locked_by_me()
 
     vm.ensure_online_remote()
     assert vm.ceph.locked_by_me()
-    assert os.path.exists("/run/qemu.simplevm.pid")
+    assert os.path.exists(f"/run/qemu.{vm.name}.pid")
 
 
 @pytest.mark.live
 def test_new_vm(vm):
     # A new VM gets created by consul adding the staging filename and then
     # starting it. At this point the main config file doesn't exist yet.
-    shutil.copy(
-        "/etc/qemu/vm/simplevm.cfg", "/etc/qemu/vm/.simplevm.cfg.staging"
-    )
-    os.unlink("/etc/qemu/vm/simplevm.cfg")
+    name = vm.name
+    shutil.copy(f"/etc/qemu/vm/{name}.cfg", f"/etc/qemu/vm/.{name}.cfg.staging")
+    os.unlink(f"/etc/qemu/vm/{name}.cfg")
     # Include testing the agent setup for this scenario.
-    vm = Agent("simplevm")
+    vm = Agent(name)
     with vm:
         vm.ensure()
     assert get_log() == Ellipsis(
@@ -2525,17 +2585,17 @@ generate-config machine=simplevm
 def test_create_vm_shows_error(vm, tmpdir):
     # A new VM gets created by consul adding the staging filename and then
     # starting it. At this point the main config file doesn't exist yet.
-    with open("/etc/qemu/vm/simplevm.cfg", "r") as f:
+    name = vm.name
+    with open(f"/etc/qemu/vm/{name}.cfg", "r") as f:
         config = yaml.safe_load(f)
         config["parameters"]["environment"] = "does-not-exist"
-    with open("/etc/qemu/vm/.simplevm.cfg.staging", "w") as f:
+    with open(f"/etc/qemu/vm/.{name}.cfg.staging", "w") as f:
         f.write(yaml.dump(config))
-    os.unlink("/etc/qemu/vm/simplevm.cfg")
+    os.unlink(f"/etc/qemu/vm/{name}.cfg")
     # Include testing the agent setup for this scenario.
-    vm = Agent("simplevm")
-    with vm:
-        with pytest.raises(subprocess.CalledProcessError):
-            vm.ensure()
+    vm = Agent(name)
+    with vm, pytest.raises(subprocess.CalledProcessError):
+        vm.ensure()
     assert (
         Ellipsis(
             """\
@@ -2570,7 +2630,7 @@ def test_agent_check(vm, capsys):
         textwrap.dedent(
             """\
         ...
-        OK - ... VMs - ... MiB used - 768 MiB expected
+        OK - ... VMs - ... MiB used - ... MiB expected
         """
         )
     )

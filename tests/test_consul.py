@@ -255,7 +255,7 @@ def test_snapshot_online_vm(vm):
     vm.qemu.qmp.close()
     get_log()
 
-    snapshot = {"vm": "simplevm", "snapshot": "backy-1234"}
+    snapshot = {"vm": vm.name, "snapshot": "backy-1234"}
     event = prepare_consul_event("snapshot/7468743", snapshot, 123)
     Agent.handle_consul_event(event)
     assert (
@@ -308,7 +308,7 @@ def test_snapshot_offline_vm(vm):
 
     print(get_log())
 
-    snapshot = {"vm": "simplevm", "snapshot": "backy-1234"}
+    snapshot = {"vm": vm.name, "snapshot": "backy-1234"}
     event = prepare_consul_event("snapshot/7468743", snapshot, 123)
     Agent.handle_consul_event(event)
     assert get_log() == Ellipsis(

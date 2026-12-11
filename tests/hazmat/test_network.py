@@ -1,4 +1,5 @@
 import json
+import subprocess
 from ipaddress import ip_interface
 from pathlib import Path
 from subprocess import CalledProcessError
@@ -30,19 +31,26 @@ def test_interface_info_missing():
         iproute2.Interface.get("not a valid name", Mock())
 
 
-def test_interface_ensure():
+def test_interface_ensure(ident):
+    # A real tap device is created, so it needs a name of its own.
+    name = f"t{ident.token}"[:15]
     interface = Interface(
-        name="test",
+        name=name,
         linktype=LinkType.bridged,
         network_abbreviation="srv",
         mac="00:00:00:00:00:00",
         network_number=3,
     )
-    info = ensure_tap_interface(interface, "sometest", Mock())
-    assert info.altnames == ("sometest",)
+    # Altnames are host-global as well.
+    alt1, alt2 = f"sometest{ident.token}", f"someothertest{ident.token}"
+    try:
+        info = ensure_tap_interface(interface, alt1, Mock())
+        assert info.altnames == (alt1,)
 
-    info = ensure_tap_interface(interface, "someothertest", Mock())
-    assert info.altnames == ("sometest", "someothertest")
+        info = ensure_tap_interface(interface, alt2, Mock())
+        assert info.altnames == (alt1, alt2)
+    finally:
+        subprocess.run(["ip", "link", "delete", name])
 
 
 def test_prepare_network():
@@ -63,7 +71,10 @@ def test_prepare_network():
     network = Network(qemu, Mock())
     network.start()
 
-    tuntap = iproute2.TunTap.list(Mock())
+    # Other tests may have their own devices around at the same time.
+    tuntap = [
+        t for t in iproute2.TunTap.list(Mock()) if t.ifname.endswith("2345")
+    ]
     tuntap.sort(key=lambda x: x.ifname)
     assert len(tuntap) == 2
 

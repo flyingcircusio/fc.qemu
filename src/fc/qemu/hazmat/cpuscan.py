@@ -5,7 +5,7 @@ from typing import Iterable, Optional
 
 from fc.qemu.util import log
 
-from .qemu import Qemu
+from .qemu import CPUSCAN_NAME, Qemu
 
 FNULL = open(os.devnull, "w")
 
@@ -140,6 +140,8 @@ def scan_cpus(host: Optional["QemuHost"] = None) -> list[Variation]:
         task = subprocess.Popen(
             [
                 Qemu.executable,
+                "-name",
+                CPUSCAN_NAME,
                 "-cpu",
                 variation.cpu_arg + ",enforce",
                 "-machine",
