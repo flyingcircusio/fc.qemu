@@ -101,6 +101,11 @@ class Image(ABC):
         self.device = self.rbdimage.map()
 
     def unmap(self):
+        if self.device:
+            # Writing to the device (mkfs, xfs_db, ...) makes udev probe it
+            # once it is closed. Unmapping while udev still holds it open
+            # fails with EBUSY.
+            self.cmd("udevadm settle")
         self.rbdimage.unmap()
         self.part1dev = None
         self.device = None
