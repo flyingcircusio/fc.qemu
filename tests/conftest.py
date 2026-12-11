@@ -1,6 +1,7 @@
 import contextlib
 import errno
 import fcntl
+import ipaddress
 import itertools
 import json
 import os
@@ -574,9 +575,26 @@ class Ident:
         self.worker = worker_number()
         self.token = f"t{self.worker}x{next(_token_counter):04d}"
         self._ids = 0
+        # (actual, canonical) textual prefixes of the guest networks of this
+        # test's VMs, see `unique_networks`.
+        self.address_aliases: list[tuple[str, str]] = []
 
     def name(self, base: str) -> str:
         return f"{base}{self.token}"
+
+    def to_actual(self, text: str) -> str:
+        """Translate canonical guest addresses (as in the fixtures) in `text`
+        to the ones this test's VMs actually use."""
+        for actual, canonical in self.address_aliases:
+            text = text.replace(canonical, actual)
+        return text
+
+    def to_canonical(self, text: str) -> str:
+        """Translate this test's actual guest addresses back to the canonical
+        ones from the fixtures."""
+        for actual, canonical in self.address_aliases:
+            text = text.replace(actual, canonical)
+        return text
 
     def new_vm_id(self) -> int:
         assert self._ids < VM_IDS_PER_WORKER, "too many VMs in one test"
@@ -955,6 +973,52 @@ def unmap_images_of(token: str):
 # qemu/kvm related fixtures
 
 
+def unique_networks(
+    networks: dict[str, list[str]], vm_id: int, ident: Ident
+) -> dict[str, list[str]]:
+    """Move a VM's guest networks to prefixes unique to this VM.
+
+    Host routes for the guest addresses all go into the one shared VRF table,
+    and the kernel refuses a second route to the same address on another tap
+    device. Concurrently running tests therefore must not use the same guest
+    addresses.
+
+    Only the network part is replaced (IPv4: /24, IPv6: /64), so the host
+    parts, and thus the order of addresses in the logs and in the routing
+    table, stay the same. Logs are mapped back to the canonical addresses,
+    `Ident.to_actual`/`to_canonical` translate in the tests.
+    """
+    offset = vm_id - VM_ID_BASE
+    assert 0 <= offset < 256, offset
+    result: dict[str, list[str]] = {}
+    for network, addresses in networks.items():
+        net = ipaddress.ip_network(network)
+        if net.version == 4:
+            assert net.prefixlen == 24, network
+            canonical = network.rsplit(".", 1)[0] + "."
+            actual = f"198.18.{offset}."
+        else:
+            assert net.prefixlen == 64, network
+            head = network.split("::")[0].split(":")
+            assert len(head) == 4, network
+            canonical = ":".join(head) + ":"
+            head[2] = f"{0x1000 + offset:x}"
+            actual = ":".join(head) + ":"
+        if (actual, canonical) not in ident.address_aliases:
+            ident.address_aliases.append((actual, canonical))
+            _register_aliases(actual, canonical)
+        result[network.replace(canonical, actual)] = [
+            address.replace(canonical, actual) for address in addresses
+        ]
+    for network, addresses in result.items():
+        # The textual mapping only works if the kernel (and the ipaddress
+        # module) spell the actual addresses the same way.
+        assert str(ipaddress.ip_network(network)) == network
+        for address in addresses:
+            assert str(ipaddress.ip_address(address)) == address
+    return result
+
+
 def write_unique_vm_cfg(name, config_dir, ident):
     """Write `fixtures/<name>.yaml` as a VM with this test's own identity.
 
@@ -969,6 +1033,11 @@ def write_unique_vm_cfg(name, config_dir, ident):
     actual_id = ident.new_vm_id()
     data["name"] = data["parameters"]["name"] = actual_name
     data["parameters"]["id"] = actual_id
+    for interface in data["parameters"]["interfaces"].values():
+        if interface.get("networks"):
+            interface["networks"] = unique_networks(
+                interface["networks"], actual_id, ident
+            )
     (config_dir / f"{actual_name}.cfg").write_text(yaml.safe_dump(data))
     _register_aliases(actual_name, name)
     # Ports are derived from the id (monitor = id + 20000).

@@ -208,12 +208,12 @@ class ConfigureRoutedInterface(ConfigureInterface):
                     action="reconciling",
                 )
 
-            for route in add:
+            for route in sorted_ipset(add):
                 self._ip(
                     f"-{route.version} route add {route} "
                     f"dev {self.interface.name} vrf {vrf} proto fc-qemu"
                 )
-            for route in remove:
+            for route in sorted_ipset(remove):
                 self._ip(
                     f"-{route.version} route del {route} "
                     f"dev {self.interface.name} vrf {vrf}"

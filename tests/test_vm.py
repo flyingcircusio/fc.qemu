@@ -19,7 +19,7 @@ from fc.qemu.agent import Agent, InvalidCommand, swap_size, tmp_size
 from fc.qemu.hazmat.ceph import VolumeSpecification
 from fc.qemu.typing import RouteDict
 from fc.qemu.util import GiB, MiB
-from tests.conftest import get_log
+from tests.conftest import Ident, get_log
 from tests.ellipsis import Ellipsis
 
 #: `Ceph.lock()`: the VM's sidecar object first, then the volumes that still
@@ -1179,19 +1179,23 @@ def kernel_tap_device(kernel_vrf_device: str, ident):
     subprocess.check_call(["ip", "link", "delete", tap])
 
 
-def manage_routes_for_vrf(vrfname: str) -> Callable[..., None]:
+def manage_routes_for_vrf(vrfname: str, ident: Ident) -> Callable[..., None]:
+    """Manage routes in the VRF. Takes canonical guest addresses."""
+
     def func(*args: str):
+        args = tuple(ident.to_actual(arg) for arg in args)
         subprocess.check_call(["ip", "route"] + list(args) + ["vrf", vrfname])
 
     return func
 
 
 def show_routes_for_vrf(
-    vrfname: str, devs: tuple[str, ...]
+    vrfname: str, devs: tuple[str, ...], ident: Ident
 ) -> Callable[[], list[RouteDict]]:
     """Show the routes of the (host-global) VRF that point to `devs`.
 
-    Other tests have routes in the same VRF at the same time.
+    Other tests have routes in the same VRF at the same time. Destinations
+    are translated back to the canonical guest addresses.
     """
 
     def func() -> list[RouteDict]:
@@ -1203,12 +1207,15 @@ def show_routes_for_vrf(
             data = data.decode("utf-8", errors="replace")
             if data:
                 routes.extend(json.loads(data))
-        return [
+        routes = [
             x
             for x in routes
             if x.get("dev") in devs
             and ("protocol" not in x or x["protocol"] != "kernel")
         ]
+        for x in routes:
+            x["dst"] = ident.to_canonical(x["dst"])
+        return routes
 
     return func
 
@@ -1249,12 +1256,14 @@ def route_json_v6(
 
 
 @pytest.mark.live
-def test_vm_host_routes(vm_with_pub: Agent, kernel_vrf_device: str):
+def test_vm_host_routes(
+    vm_with_pub: Agent, kernel_vrf_device: str, ident: Ident
+):
     vm = vm_with_pub
 
-    manage_routes = manage_routes_for_vrf(kernel_vrf_device)
+    manage_routes = manage_routes_for_vrf(kernel_vrf_device, ident)
     show_routes = show_routes_for_vrf(
-        kernel_vrf_device, (f"tpub{vm.qemu.cfg['id']}",)
+        kernel_vrf_device, (f"tpub{vm.qemu.cfg['id']}",), ident
     )
 
     guest_v4 = route_json_v4("192.0.2.23", f"tpub{vm.qemu.cfg['id']}")
@@ -1410,9 +1419,9 @@ ip args=-j -6 route show vrf vrfpub dev tpub3456 machine=simplepubvm subsystem=n
 ip>\t[{"dst":"2001:db8:0:42::23","protocol":"fc-qemu","metric":1024,"flags":[],"pref":"medium"},{"dst":"fe80::/64","protocol":"kernel","metric":256,"flags":[],"pref":"medium"},{"type":"multicast","dst":"ff00::/8","protocol":"kernel","metric":256,"flags":[],"pref":"medium"}]
 ip machine=simplepubvm returncode=0 subsystem=network
 ensure-routes action=reconciling current_routes=['192.0.2.23/32', '2001:db8:0:42::23/128'] iface=tpub3456 machine=simplepubvm subsystem=network target_routes=['203.0.113.38/32', '2001:db8:0:47::2014/128'] vrf=vrfpub
-ip args=-6 route add 2001:db8:0:47::2014/128 dev tpub3456 vrf vrfpub proto fc-qemu machine=simplepubvm subsystem=network
-ip machine=simplepubvm returncode=0 subsystem=network
 ip args=-4 route add 203.0.113.38/32 dev tpub3456 vrf vrfpub proto fc-qemu machine=simplepubvm subsystem=network
+ip machine=simplepubvm returncode=0 subsystem=network
+ip args=-6 route add 2001:db8:0:47::2014/128 dev tpub3456 vrf vrfpub proto fc-qemu machine=simplepubvm subsystem=network
 ip machine=simplepubvm returncode=0 subsystem=network
 ip args=-4 route del 192.0.2.23/32 dev tpub3456 vrf vrfpub machine=simplepubvm subsystem=network
 ip machine=simplepubvm returncode=0 subsystem=network
@@ -1438,14 +1447,20 @@ ip machine=simplepubvm returncode=0 subsystem=network\
 
 @pytest.mark.live
 def test_vm_host_routes_orthogonal(
-    vm_with_pub: Agent, kernel_vrf_device: str, kernel_tap_device: str, patterns
+    vm_with_pub: Agent,
+    kernel_vrf_device: str,
+    kernel_tap_device: str,
+    patterns,
+    ident: Ident,
 ):
 
     vm = vm_with_pub
 
-    manage_routes = manage_routes_for_vrf(kernel_vrf_device)
+    manage_routes = manage_routes_for_vrf(kernel_vrf_device, ident)
     show_routes = show_routes_for_vrf(
-        kernel_vrf_device, (f"tpub{vm.qemu.cfg['id']}", kernel_tap_device)
+        kernel_vrf_device,
+        (f"tpub{vm.qemu.cfg['id']}", kernel_tap_device),
+        ident,
     )
 
     guest_v4 = route_json_v4("192.0.2.23", f"tpub{vm.qemu.cfg['id']}")
