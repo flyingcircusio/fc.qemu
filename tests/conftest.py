@@ -609,26 +609,6 @@ class Ident:
 
 
 @pytest.fixture(autouse=True)
-def serialize_xfs_uuid_regeneration(monkeypatch):
-    """Clones of the same base image share the XFS UUID of their root fs.
-
-    Linux refuses to mount two filesystems with the same UUID at the same time.
-    `RootSpec.regen_xfs_uuid` has to mount a fresh clone *before* it can change
-    the UUID, so concurrent VM starts (in other test workers) would fail
-    there. Take a host-wide lock around it.
-    """
-    from fc.qemu.hazmat.ceph import RootSpec
-
-    original = RootSpec.regen_xfs_uuid
-
-    def regen_xfs_uuid(self):
-        with ceph_setup_lock("/tmp/fc.qemu-xfs-uuid.lock"):
-            return original(self)
-
-    monkeypatch.setattr(RootSpec, "regen_xfs_uuid", regen_xfs_uuid)
-
-
-@pytest.fixture(autouse=True)
 def only_own_vms_count_as_booked_memory(request, monkeypatch, ident):
     """Keep other tests' qemu processes out of the memory accounting.
 

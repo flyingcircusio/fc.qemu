@@ -213,7 +213,7 @@ udevadm machine=simplevm returncode=0 subsystem=ceph volume=rbd.ssd/simplevm.roo
 blkid args=/dev/rbd/rbd.ssd/simplevm.root-part1 machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.root
 blkid> /dev/rbd/rbd.ssd/simplevm.root-part1: UUID="a61845ec-9231-498c-9783-f5f4e5780215" BLOCK_SIZE="512" TYPE="xfs" PARTLABEL="ROOT" PARTUUID="62f28083-9957-4daa-b3f0-e44b99827cdd"
 blkid machine=simplevm returncode=0 subsystem=ceph volume=rbd.ssd/simplevm.root
-mount args="/dev/rbd/rbd.ssd/simplevm.root-part1" "/mnt/rbd/rbd.ssd/simplevm.root" machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.root
+mount args=-o nouuid,ro "/dev/rbd/rbd.ssd/simplevm.root-part1" "/mnt/rbd/rbd.ssd/simplevm.root" machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.root
 mount machine=simplevm returncode=0 subsystem=ceph volume=rbd.ssd/simplevm.root
 umount args="/mnt/rbd/rbd.ssd/simplevm.root" machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.root
 umount machine=simplevm returncode=0 subsystem=ceph volume=rbd.ssd/simplevm.root
@@ -638,7 +638,7 @@ udevadm machine=simplevm returncode=0 subsystem=ceph volume=rbd.ssd/simplevm.roo
 blkid args=/dev/rbd/rbd.ssd/simplevm.root-part1 machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.root
 blkid> /dev/rbd/rbd.ssd/simplevm.root-part1: ...
 blkid machine=simplevm returncode=0 subsystem=ceph volume=rbd.ssd/simplevm.root
-mount args="/dev/rbd/rbd.ssd/simplevm.root-part1" "/mnt/rbd/rbd.ssd/simplevm.root" machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.root
+mount args=-o nouuid,ro "/dev/rbd/rbd.ssd/simplevm.root-part1" "/mnt/rbd/rbd.ssd/simplevm.root" machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.root
 mount machine=simplevm returncode=0 subsystem=ceph volume=rbd.ssd/simplevm.root
 umount args="/mnt/rbd/rbd.ssd/simplevm.root" machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.root
 umount machine=simplevm returncode=0 subsystem=ceph volume=rbd.ssd/simplevm.root
@@ -716,7 +716,7 @@ create-vm machine=simplevm subsystem=ceph
 /nix/store/.../bin/fc-create-vm args=-I simplevm machine=simplevm subsystem=ceph
 fc-create-vm> ...
 blkid> PARTLABEL=ROOT
-mount args="/dev/rbd/rbd.ssd/simplevm.root-part1" "/mnt/rbd/rbd.ssd/simplevm.root" machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.root
+mount args=-o nouuid,ro "/dev/rbd/rbd.ssd/simplevm.root-part1" "/mnt/rbd/rbd.ssd/simplevm.root" machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.root
 mount machine=simplevm returncode=0 subsystem=ceph volume=rbd.ssd/simplevm.root
 umount args="/mnt/rbd/rbd.ssd/simplevm.root" machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.root
 umount machine=simplevm returncode=0 subsystem=ceph volume=rbd.ssd/simplevm.root

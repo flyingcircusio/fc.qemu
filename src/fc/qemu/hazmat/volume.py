@@ -119,7 +119,7 @@ class Image(ABC):
         finally:
             self.unmap()
 
-    def mount(self):
+    def mount(self, options: str = ""):
         if self.mountpoint is not None:
             return
         if not self.device:
@@ -129,7 +129,8 @@ class Image(ABC):
         mountpoint = Path("/mnt/rbd") / self.fullname
         mountpoint.mkdir(parents=True, exist_ok=True)
         self.wait_for_part1dev()
-        self.cmd(f'mount "{self.part1dev}" "{mountpoint}"')
+        opts = f"-o {options} " if options else ""
+        self.cmd(f'mount {opts}"{self.part1dev}" "{mountpoint}"')
         self.mountpoint = mountpoint
 
     def umount(self):
@@ -140,13 +141,13 @@ class Image(ABC):
         self.mountpoint = None
 
     @contextlib.contextmanager
-    def mounted(self):
+    def mounted(self, options: str = ""):
         """Mounts the image and yields mountpoint."""
         must_unmap = False
         if not self.device:
             self.map()
             must_unmap = True
-        self.mount()
+        self.mount(options)
         try:
             assert self.mountpoint
             yield self.mountpoint

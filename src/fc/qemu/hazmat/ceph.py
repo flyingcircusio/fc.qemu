@@ -426,8 +426,10 @@ class RootSpec(VolumeSpecification):
                     reason="filesystem type != xfs",
                 )
                 return
-            with self.volume.mounted():
-                # Mount once to ensure a clean log.
+            # Mount once to ensure a clean log. Fresh clones of the same
+            # image share its UUID, which XFS refuses to mount twice: ignore
+            # it, so VMs from one image can be created at the same time.
+            with self.volume.mounted(options="nouuid,ro"):
                 pass
             self.log.info("regenerate-xfs-uuid", device=partition)
             self.cmd(f"xfs_db -x -c 'uuid generate' {partition}")
