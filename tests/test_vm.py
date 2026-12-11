@@ -171,6 +171,17 @@ simplevm              acquire-remote-migration-lock  result='success
 TEST_FIRST_START_VARIATION = """\
 acquire-lock machine=simplevm target=/run/qemu.simplevm.lock
 acquire-lock count=1 machine=simplevm result=locked target=/run/qemu.simplevm.lock
+acquire-feature-flag-cache-lock path=/run/qemu.host.flags result=locked
+release-feature-flag-cache-lock path=/run/qemu.host.flags result=released
+acquire-feature-flag-cache-lock machine=simplevm path=/run/qemu.host.flags result=locked
+release-feature-flag-cache-lock machine=simplevm path=/run/qemu.host.flags result=released
+acquire-feature-flag-cache-lock machine=simplevm path=/run/qemu.simplevm.flags result=locked
+release-feature-flag-cache-lock machine=simplevm path=/run/qemu.simplevm.flags result=released
+vm-feature-flags flags=['lockv2'] machine=simplevm
+acquire-feature-flag-cache-lock machine=simplevm path=/run/qemu.simplevm.flags result=locked
+release-feature-flag-cache-lock machine=simplevm path=/run/qemu.simplevm.flags result=released
+record-vm-feature-flags added=['lockv2'] flags=['lockv2'] machine=simplevm subsystem=ceph
+activate-vm-feature-flags flags=['lockv2'] machine=simplevm result=activated
 rados-lock machine=simplevm subsystem=ceph
 pre-start machine=simplevm subsystem=ceph volume_spec=root
 ensure-presence machine=simplevm subsystem=ceph volume_spec=root
@@ -235,9 +246,6 @@ enable-rbd-feature feature=exclusive-lock machine=simplevm subsystem=ceph volume
 enable-rbd-feature feature=object-map machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.tmp
 pre-start machine=simplevm subsystem=ceph volume_spec=cidata
 ensure-presence machine=simplevm subsystem=ceph volume_spec=cidata
-acquire-feature-flag-cache-lock path=/run/qemu.host.flags result=locked
-release-feature-flag-cache-lock path=/run/qemu.host.flags result=released
-vm-feature-flags flags=['lockv2'] machine=simplevm
 ensure-size machine=simplevm subsystem=ceph volume_spec=root
 start machine=simplevm subsystem=ceph volume_spec=root
 start-root machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.root
@@ -436,10 +444,6 @@ def test_simple_vm_lifecycle_start_stop(vm: Agent, patterns: PatternsLib):
 acquire-lock machine=simplevm target=/run/qemu.simplevm.lock
 acquire-lock count=1 machine=simplevm result=locked target=/run/qemu.simplevm.lock
 
-acquire-feature-flag-cache-lock path=/run/qemu.host.flags result=locked
-release-feature-flag-cache-lock path=/run/qemu.host.flags result=released
-vm-feature-flags flags=['lockv2'] machine=simplevm
-
 ensure-size machine=simplevm subsystem=ceph volume_spec=root
 start machine=simplevm subsystem=ceph volume_spec=root
 start-root machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.root
@@ -571,6 +575,16 @@ lock machine=simplevm subsystem=ceph volume=rbd.ssd/simplevm.tmp
 """
     )
 
+    # Reporting VM feature flags to the directory happens lazily, depending
+    # on what the directory has already acknowledged.
+    start.optional(
+        """
+acquire-feature-flag-cache-lock ...
+release-feature-flag-cache-lock ...
+supported-vm-feature-flags flags=['lockv2']
+vm-feature-flags flags=['lockv2'] machine=simplevm
+"""
+    )
     start.optional(
         """
 ip ...
@@ -661,6 +675,15 @@ qmp_capabilities arguments={} id=None machine=simplevm subsystem=qemu/qmp
     # `ensure_features` finds them already set and stays quiet, which is why
     # this belongs to `bootstrap` and not to `start`.
     bootstrap.in_order(ENABLE_FEATURES)
+    # A fresh VM activates LOCK_V2 before `Ceph.start()` enables the features:
+    # the directory learns about the new restriction first.
+    bootstrap.in_order(
+        """
+vm-feature-flags flags=['lockv2'] machine=simplevm
+record-vm-feature-flags added=['lockv2'] flags=['lockv2'] machine=simplevm subsystem=ceph
+activate-vm-feature-flags flags=['lockv2'] machine=simplevm result=activated
+"""
+    )
 
     first_start = patterns.first_start
     first_start.merge("start", "bootstrap")
@@ -668,6 +691,10 @@ qmp_capabilities arguments={} id=None machine=simplevm subsystem=qemu/qmp
     # Validate the pattern
     assert TEST_FIRST_START_VARIATION == first_start
     assert out == first_start
+    # The point of no return of LOCK_V2 only comes after the activation.
+    assert out.index("activate-vm-feature-flags") < out.index(
+        "enable-rbd-feature feature=exclusive-lock"
+    )
 
     # The feature upgrade is the whole point of those log lines, so check it
     # actually landed on the images rather than only in the log.
@@ -2375,7 +2402,6 @@ simplevm              acquire-lock                   target='/run/qemu.simplevm.
 simplevm              acquire-lock                   count=1 result='locked' target='/run/qemu.simplevm.lock'
 
 simplevm              inmigrate
-simplevm              vm-feature-flags               flags=['lockv2']
 simplevm              start-server                   type='incoming' url='http://...test.gocept.net:.../'
 simplevm              setup-incoming-api             cookie='...'
 simplevm              consul-register-inmigrate
@@ -2456,6 +2482,9 @@ simplevm> rbd status --format json...
 acquire-feature-flag-cache-lock path='...run/qemu.host.flags' result='locked'
 release-feature-flag-cache-lock path='...run/qemu.host.flags' result='released'
 supported-vm-feature-flags     flags=['lockv2']
+simplevm              acquire-feature-flag-cache-lock path='...run/qemu.simplevm.flags' result='locked'
+simplevm              release-feature-flag-cache-lock path='...run/qemu.simplevm.flags' result='released'
+simplevm              vm-feature-flags               flags=['lockv2']
 """
     )
     # The test VM has no guest agent, so every guest interaction that

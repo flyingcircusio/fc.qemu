@@ -64,6 +64,8 @@ class RadosMock:
             tuple[str, str, str], dict[str, libceph.RadosLocker]
         ] = {}
         self._lock_nonce = 0
+        # xattrs on rados objects, keyed like `_objects`.
+        self._xattrs: dict[tuple[str, str, str], dict[str, str]] = {}
 
     def open_ioctx(self, pool):
         if pool not in self._ioctx:
@@ -125,6 +127,15 @@ class RadosMock:
             tag="",
             lockers=[] if locker is None else [locker],
         )
+
+    def getxattr(self, pool, obj_name, attr, namespace=""):
+        return self._xattrs.get((pool, namespace, obj_name), {}).get(attr)
+
+    def setxattr(self, pool, obj_name, attr, value, namespace=""):
+        key = (pool, namespace, obj_name)
+        # Like the real thing: setting an xattr needs the object.
+        assert key in self._objects, f"no such object: {key}"
+        self._xattrs.setdefault(key, {})[attr] = value
 
 
 class IoctxMock:

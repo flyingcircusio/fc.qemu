@@ -4,6 +4,21 @@ Release notes
 1.8 (unreleased)
 ----------------
 
+- VM feature flags: enforce locally, keep the directory off the critical path (PL-135929)
+
+  The flags a VM requires are now stored in Ceph, as an xattr on the VM's sidecar rados object,
+  instead of only being reported to the directory. Hosts refuse to start or inmigrate a VM that
+  requires flags they do not support, including flags they do not know about.
+
+  Starting and inmigrating VMs no longer requires the directory: flags are reported to it
+  lazily (only on changes) and failures to do so are logged and retried later.
+
+  A VM switches to `lockv2` (enabling `exclusive-lock` on its volumes) only after the directory
+  has acknowledged both this host's support and the VM's new requirement, so that the directory
+  never places a VM on a host that can not run it. Volumes that already have `exclusive-lock`
+  get `lockv2` recorded retroactively.
+  See `fc.qemu.flags` for the life cycle of flags.
+
 - `fc-qemu report-supported-cpu-models` -> `fc-qemu report-host-to-directory`
 
   The subcommand shall be called by the KVM host irrespectively of any running VMs. Additionally

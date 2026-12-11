@@ -10,13 +10,10 @@ import pytest
 from pytest_patterns.plugin import PatternsLib
 
 import fc.qemu.util as util
-from fc.qemu.agent import (
-    Agent,
-    HostFeatureFlagCache,
-    HostSupportedVMFeatureFlags,
-)
+from fc.qemu.agent import Agent, host_feature_flag_cache
 from fc.qemu.exc import EnvironmentChanged, VMStateInconsistent
-from fc.qemu.hazmat.ceph import Ceph
+from fc.qemu.flags import FeatureFlagSet, UnsupportedVMFeatureFlags
+from fc.qemu.hazmat.ceph import Ceph, VMFeatureFlagStore
 from fc.qemu.hazmat.qemu import (
     Qemu,
     detect_current_machine_type,
@@ -363,7 +360,7 @@ supported-cpu-model architecture=... description=... id=...
 def test_host_reports_supported_vm_feature_flags_on_cold_cache(
     directory_mock, patterns: PatternsLib
 ):
-    cache = HostFeatureFlagCache(Agent.prefix)
+    cache = host_feature_flag_cache(Agent.prefix)
     assert not cache.path.exists()
 
     Agent.report_supported_vm_feature_flags()
@@ -387,7 +384,7 @@ release-feature-flag-cache-lock path=...run/qemu.host.flags result=released
 def test_host_reports_supported_vm_feature_flags_on_cache_mismatch(
     directory_mock, patterns: PatternsLib
 ):
-    cache = HostFeatureFlagCache(Agent.prefix)
+    cache = host_feature_flag_cache(Agent.prefix)
     cache.path.write_text('["somethingelse"]')
 
     Agent.report_supported_vm_feature_flags()
@@ -411,10 +408,8 @@ def test_host_does_not_report_supported_vm_feature_flags_on_cache_match(
     directory_mock, patterns: PatternsLib
 ):
     # initial cache seed, drop logs
-    seed_cache = HostFeatureFlagCache(Agent.prefix)
-    seed_cache.save(
-        HostSupportedVMFeatureFlags(Agent.SUPPORTED_VM_FEATURE_FLAGS)
-    )
+    seed_cache = host_feature_flag_cache(Agent.prefix)
+    seed_cache.save(FeatureFlagSet(Agent.SUPPORTED_VM_FEATURE_FLAGS))
     get_log()
 
     Agent.report_supported_vm_feature_flags()
@@ -430,12 +425,12 @@ release-feature-flag-cache-lock path=...run/qemu.host.flags result=released
 
 def test_host_feature_flag_cache_serialises_concurrent_access():
     """The cache file is used as a lock for itself to prevent concurrent I/O."""
-    cache = HostFeatureFlagCache(Agent.prefix, NULL_LOGGER)
+    cache = host_feature_flag_cache(Agent.prefix, NULL_LOGGER)
     cache.path.write_text('["lockv2"]')
 
     started = threading.Event()
     finished = threading.Event()
-    loaded: list[HostSupportedVMFeatureFlags | None] = []
+    loaded: list[FeatureFlagSet | None] = []
 
     def load():
         started.set()
@@ -460,6 +455,171 @@ def test_host_feature_flag_cache_serialises_concurrent_access():
         loader.join(5)
 
     assert not loader.is_alive()
-    assert loaded == [
-        HostSupportedVMFeatureFlags(Agent.SUPPORTED_VM_FEATURE_FLAGS)
+    assert loaded == [FeatureFlagSet(Agent.SUPPORTED_VM_FEATURE_FLAGS)]
+
+
+########################################################
+# VM feature flags: local enforcement and directory sync
+
+
+def test_vm_without_recorded_flags_passes_the_check(simplevm_cfg, ceph_inst):
+    a = Agent(simplevm_cfg)
+    with a:
+        assert a.ceph.vm_flags.load() == frozenset()
+        a.check_vm_feature_flags()
+
+
+def test_vm_with_supported_flags_passes_the_check(simplevm_cfg, ceph_inst):
+    a = Agent(simplevm_cfg)
+    with a:
+        a.ceph.vm_flags.add("lockv2")
+        a.check_vm_feature_flags()
+
+
+@pytest.mark.parametrize("action", ["start", "inmigrate"])
+def test_vm_with_unknown_flags_is_refused(simplevm_cfg, ceph_inst, action):
+    """A VM requiring a flag this host does not know about must not run here.
+
+    This fails closed: a flag written by a newer fc.qemu is unknown to us
+    by definition.
+    """
+    a = Agent(simplevm_cfg)
+    with a:
+        a.ceph.vm_flags.add("lockv2", "frobnicate")
+        get_log()
+        with pytest.raises(UnsupportedVMFeatureFlags, match="frobnicate"):
+            getattr(a, action)()
+        # Refused before touching any locks.
+        assert a.ceph.vm_lock.locker() is None
+    assert (
+        "unsupported-vm-feature-flags machine=simplevm "
+        "required=['frobnicate', 'lockv2'] unsupported=['frobnicate']"
+    ) in get_log()
+
+
+def test_vm_flag_check_does_not_need_the_directory(
+    simplevm_cfg, ceph_inst, directory_mock
+):
+    directory_mock.report_supported_vm_feature_flags.side_effect = OSError(
+        "directory down"
+    )
+    directory_mock.report_vm_feature_flags.side_effect = OSError(
+        "directory down"
+    )
+    a = Agent(simplevm_cfg)
+    with a:
+        a.ceph.vm_flags.add("lockv2")
+        a._prepare_running_vm()
+    assert not directory_mock.method_calls
+
+
+def test_sync_vm_feature_flags_reports_lazily(
+    simplevm_cfg, ceph_inst, directory_mock
+):
+    a = Agent(simplevm_cfg)
+    with a:
+        a.ceph.vm_flags.add("lockv2")
+        a.sync_vm_feature_flags()
+        a.sync_vm_feature_flags()
+    assert directory_mock.method_calls == [
+        call.report_supported_vm_feature_flags(["lockv2"]),
+        call.report_vm_feature_flags(a.name, ["lockv2"]),
     ]
+    assert a.vm_feature_flag_cache.path.read_text() == '["lockv2"]'
+
+
+def test_sync_vm_feature_flags_reports_changes(
+    simplevm_cfg, ceph_inst, directory_mock
+):
+    a = Agent(simplevm_cfg)
+    with a:
+        a.sync_vm_feature_flags()
+        a.ceph.vm_flags.add("lockv2")
+        a.sync_vm_feature_flags()
+    assert directory_mock.report_vm_feature_flags.call_args_list == [
+        call(a.name, []),
+        call(a.name, ["lockv2"]),
+    ]
+
+
+def test_sync_vm_feature_flags_survives_directory_outage(
+    simplevm_cfg, ceph_inst, directory_mock
+):
+    directory_mock.report_vm_feature_flags.side_effect = OSError(
+        "directory down"
+    )
+    a = Agent(simplevm_cfg)
+    with a:
+        a.ceph.vm_flags.add("lockv2")
+        get_log()
+        a.sync_vm_feature_flags()
+        # Not cached: we try again next time.
+        assert a.vm_feature_flag_cache.load() is None
+        assert (
+            "report-feature-flags machine=simplevm reason=directory down "
+            "result=failed"
+        ) in get_log()
+
+        directory_mock.report_vm_feature_flags.side_effect = None
+        a.sync_vm_feature_flags()
+        assert a.vm_feature_flag_cache.load() == FeatureFlagSet(
+            frozenset({"lockv2"})
+        )
+
+
+def test_activation_reports_to_the_directory_before_recording(
+    simplevm_cfg, ceph_inst, directory_mock
+):
+    """The directory has to know about a new restriction before it takes
+    effect, so it never places the VM on a host that can't run it."""
+    a = Agent(simplevm_cfg)
+    seen_in_ceph_at_report = []
+
+    def report(name, flags):
+        seen_in_ceph_at_report.append(VMFeatureFlagStore(a.ceph.vm_lock).load())
+
+    directory_mock.report_vm_feature_flags.side_effect = report
+    with a:
+        a.activate_vm_feature_flags()
+        assert a.ceph.vm_flags.load() == {"lockv2"}
+    assert directory_mock.method_calls == [
+        call.report_supported_vm_feature_flags(["lockv2"]),
+        call.report_vm_feature_flags(a.name, ["lockv2"]),
+    ]
+    assert seen_in_ceph_at_report == [frozenset()]
+    assert (
+        "activate-vm-feature-flags flags=['lockv2'] machine=simplevm "
+        "result=activated"
+    ) in get_log()
+
+
+def test_activation_is_a_noop_once_activated(
+    simplevm_cfg, ceph_inst, directory_mock
+):
+    a = Agent(simplevm_cfg)
+    with a:
+        a.ceph.vm_flags.add("lockv2")
+        a.activate_vm_feature_flags()
+    assert not directory_mock.method_calls
+
+
+@pytest.mark.parametrize(
+    "failing",
+    ["report_supported_vm_feature_flags", "report_vm_feature_flags"],
+)
+def test_activation_is_postponed_without_the_directory(
+    simplevm_cfg, ceph_inst, directory_mock, failing
+):
+    """Host flags not effective, or the VM's new requirement not
+    acknowledged: either way the VM keeps its current flags."""
+    getattr(directory_mock, failing).side_effect = OSError("directory down")
+    a = Agent(simplevm_cfg)
+    with a:
+        get_log()
+        a.activate_vm_feature_flags()
+        assert a.ceph.vm_flags.load() == frozenset()
+        assert VMFeatureFlagStore(a.ceph.vm_lock).load() == frozenset()
+    assert (
+        "activate-vm-feature-flags flags=['lockv2'] machine=simplevm "
+        "reason=directory down result=postponed"
+    ) in get_log()

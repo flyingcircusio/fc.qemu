@@ -12,8 +12,7 @@ import subprocess
 import sys
 import time
 import typing
-from collections.abc import Callable, Generator
-from enum import StrEnum
+from collections.abc import Callable
 from multiprocessing.pool import ThreadPool
 from pathlib import Path
 from types import TracebackType
@@ -32,7 +31,6 @@ import consulate
 import consulate.models.agent
 import requests
 import yaml
-from pydantic import RootModel, ValidationError
 from structlog import BoundLogger
 
 from . import directory, util
@@ -44,6 +42,14 @@ from .exc import (
     QemuNotRunning,
     VMConfigNotFound,
     VMStateInconsistent,
+)
+from .flags import (
+    ACTIVATE_VM_FEATURE_FLAGS,
+    SUPPORTED_VM_FEATURE_FLAGS,
+    FeatureFlagReportCache,
+    FeatureFlagSet,
+    UnsupportedVMFeatureFlags,
+    unsupported,
 )
 from .hazmat.ceph import Ceph
 from .hazmat.cpuscan import scan_cpus
@@ -368,84 +374,22 @@ class DummyAgent:
         pass
 
 
-class VMFeatureFlags(StrEnum):
-    LOCK_V2 = "lockv2"
-
-
-class HostSupportedVMFeatureFlags(RootModel[frozenset[VMFeatureFlags]]):
-    """Local cache for the host-supported features last reported to the directory,
-    so we only need to call the directory on changes.
-    """
-
-    def as_strings(self) -> list[str]:
-        # xmlrpc cannot marshal sets or str subclasses (i.e. StrEnum members).
-        return sorted(str(flag) for flag in self.root)
-
-
-class HostFeatureFlagCache:
-    """Serialise concurrent access to cached VM Feature Flags of this host.
-
-    Reporting HostSupportedVMFeatureFlags to the directory is in the per-vm
-    call path and also called separately in addition – hence concurrent.
-    We use the file itself as lock object and keep the lock phases short. A
-    caller receiving stale outdated cache data or corrupted invalid cache data
-    (non-atomic write) is fine, because this at most causes an additional report
-    to the directory. These reports are idempotent.
-    """
-
-    CACHE_FILE: ClassVar[Path] = Path("run/qemu.host.flags")
-
-    def __init__(self, prefix: Path, log: BoundLogger = log) -> None:
-        self.path = prefix / self.CACHE_FILE
-        self.log = log
-
-    @contextlib.contextmanager
-    def _locked(self) -> Generator[None]:
-        self.path.touch()
-        lock_fd = os.open(self.path, os.O_RDONLY)
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        self.log.debug(
-            "acquire-feature-flag-cache-lock",
-            path=str(self.path),
-            result="locked",
-        )
-        try:
-            yield
-        finally:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
-            os.close(lock_fd)
-            self.log.debug(
-                "release-feature-flag-cache-lock",
-                path=str(self.path),
-                result="released",
-            )
-
-    def load(self) -> HostSupportedVMFeatureFlags | None:
-        try:
-            with self._locked():
-                cache_raw = self.path.read_text()
-        except (
-            FileNotFoundError
-        ):  # covers also the FileNotFoundErrors from the lock implementation
-            return None
-        try:
-            return HostSupportedVMFeatureFlags.model_validate_json(cache_raw)
-        except ValidationError:
-            return None
-
-    def save(self, flags: HostSupportedVMFeatureFlags) -> None:
-        with self._locked():
-            self.path.write_text(flags.model_dump_json())
+def host_feature_flag_cache(
+    prefix: Path, log: BoundLogger = log
+) -> FeatureFlagReportCache:
+    """The host's supported flags as last acknowledged by the directory."""
+    return FeatureFlagReportCache(prefix / "run/qemu.host.flags", log)
 
 
 class Agent:
     """The agent to control a single VM."""
 
-    # for now a static flag that is reported both by host and local VMs to
-    # enforce VMs only being placed on fc.qemu hosts with software understanding
-    # VM-level Rados advisory locks.
-    SUPPORTED_VM_FEATURE_FLAGS: ClassVar[frozenset[VMFeatureFlags]] = frozenset(
-        {VMFeatureFlags.LOCK_V2}
+    # See `fc.qemu.flags`. Overridable for tests.
+    SUPPORTED_VM_FEATURE_FLAGS: ClassVar[frozenset[str]] = (
+        SUPPORTED_VM_FEATURE_FLAGS
+    )
+    ACTIVATE_VM_FEATURE_FLAGS: ClassVar[frozenset[str]] = (
+        ACTIVATE_VM_FEATURE_FLAGS
     )
 
     # Attributes on this class can be overriden (in a controlled fashion
@@ -595,15 +539,18 @@ class Agent:
         d.report_supported_cpu_models(variations)
 
     @classmethod
-    def report_supported_vm_feature_flags(cls):
+    def report_supported_vm_feature_flags(cls) -> None:
         """Reports the list of flag *this current* fc.qemu instance supports
         to directory.
 
         Only actually calls out to the directory on flag changes, as reported
-        flags from the previous invocation are cached locally.
+        flags from the previous invocation are cached locally. Once cached,
+        the flags are *effective* for this host, see `fc.qemu.flags`.
+
+        Raises if the directory is not available.
         """
-        supported = HostSupportedVMFeatureFlags(cls.SUPPORTED_VM_FEATURE_FLAGS)
-        cache = HostFeatureFlagCache(cls.prefix)
+        supported = FeatureFlagSet(cls.SUPPORTED_VM_FEATURE_FLAGS)
+        cache = host_feature_flag_cache(cls.prefix)
         if supported == cache.load():
             return
         d = directory.connect()
@@ -612,20 +559,98 @@ class Agent:
         d.report_supported_vm_feature_flags(flags)
         cache.save(supported)
 
-    def report_vm_feature_flags(self) -> None:
-        d: ServerProxy = directory.connect()
+    @property
+    def vm_feature_flag_cache(self) -> FeatureFlagReportCache:
+        """The VM's required flags as last acknowledged by the directory.
 
-        flags: list[str] = [
-            # We implicitly migrate to the new locking style and decided to
-            # optimistically report that a VM now relies on a host having
-            # v2 - even if the actual migration may not have happened yet.
-            # We don't have a persistent local flag storage to indicate that
-            # (yet).
-            # `.value`: xmlrpc cannot marshal str subclasses.
-            VMFeatureFlags.LOCK_V2.value,
-        ]
-        self.log.info("vm-feature-flags", flags=flags)
-        d.report_vm_feature_flags(self.name, flags)
+        This is a run file: it is removed when the VM leaves this host and
+        causes a fresh report on the next host.
+        """
+        return FeatureFlagReportCache(
+            self.prefix / "run" / f"qemu.{self.name}.flags", self.log
+        )
+
+    def report_vm_feature_flags(self, required: frozenset[str]) -> None:
+        """Reports the flags this VM requires to the directory.
+
+        Only actually calls out to the directory on flag changes.
+
+        Raises if the directory is not available.
+        """
+        flags = FeatureFlagSet(required)
+        cache = self.vm_feature_flag_cache
+        if flags == cache.load():
+            return
+        d: ServerProxy = directory.connect()
+        self.log.info("vm-feature-flags", flags=flags.as_strings())
+        d.report_vm_feature_flags(self.name, flags.as_strings())
+        cache.save(flags)
+
+    def check_vm_feature_flags(self) -> None:
+        """Refuse to run a VM here that requires unsupported flags.
+
+        This is the local safety check: it does not depend on the directory
+        and fails closed for flags we do not know about.
+        """
+        required = self.ceph.vm_flags.load()
+        missing = unsupported(required, self.SUPPORTED_VM_FEATURE_FLAGS)
+        if missing:
+            self.log.error(
+                "unsupported-vm-feature-flags",
+                required=sorted(required),
+                unsupported=sorted(missing),
+            )
+            raise UnsupportedVMFeatureFlags(self.name, missing)
+
+    def activate_vm_feature_flags(self) -> None:
+        """Activate the flags this VM should use. Best effort.
+
+        A flag is only activated if it is effective for this host (the
+        directory acknowledged that we support it) *and* the directory
+        acknowledged that the VM requires it from now on. Only then it is
+        recorded in Ceph, which allows the state change depending on it to
+        happen (see `VolumeSpecification.ensure_features` for LOCK_V2).
+
+        If the directory is unavailable we postpone the activation and keep
+        running with the flags the VM already has.
+        """
+        required = self.ceph.vm_flags.load()
+        new = self.ACTIVATE_VM_FEATURE_FLAGS - required
+        if not new:
+            return
+        try:
+            # Makes our supported flags effective, if not already cached.
+            self.report_supported_vm_feature_flags()
+            effective = host_feature_flag_cache(self.prefix, self.log).load()
+            if effective is None or not new <= effective.root:
+                raise RuntimeError("flags not effective for this host")
+            self.report_vm_feature_flags(required | new)
+        except Exception as e:
+            self.log.warning(
+                "activate-vm-feature-flags",
+                flags=sorted(new),
+                result="postponed",
+                reason=str(e),
+            )
+            return
+        self.ceph.vm_flags.add(*new)
+        self.log.info(
+            "activate-vm-feature-flags", flags=sorted(new), result="activated"
+        )
+
+    def sync_vm_feature_flags(self) -> None:
+        """Inform the directory about host and VM flags. Best effort.
+
+        The directory only uses the flags for placement decisions. Failing to
+        report must not keep us from managing the VM: we try again later.
+        """
+        try:
+            self.report_supported_vm_feature_flags()
+            self.report_vm_feature_flags(self.ceph.vm_flags.load())
+        except Exception as e:
+            self.log.warning(
+                "report-feature-flags", result="failed", reason=str(e)
+            )
 
     @classmethod
     def report_host_to_directory(cls):
@@ -1594,6 +1619,8 @@ class Agent:
     @running(False)
     def start(self):
         self._prepare_running_vm()
+        # A cold start is the cheapest moment to switch a VM to new flags.
+        self.activate_vm_feature_flags()
         self.ceph.start()
         self.generate_config()
         self.qemu.start()
@@ -1621,17 +1648,10 @@ class Agent:
         This is code that if it fails, we MUST abort the VM start.
 
         """
-        # We report feature flags early and optimistically: we want
-        # to limit the VMs mobility early on as we can't ensure that
-        # potential migration steps have completely successfully and
-        # also can't rely on them completing and then maybe failing
-        # to set the flag.
-        # Note: Those reports may fail, if the directory isn't online.
-        # this explicitly causes the VM not to start and not to inmigrate.
-        # to avoid inconsistencies between effective flags and actual VM
-        # state when we implicitly migrate the locks in LOCK_V2.
-        self.report_supported_vm_feature_flags()
-        self.report_vm_feature_flags()
+        # The local check is what keeps a VM off hosts that can't run it.
+        # It must not depend on the directory: VMs need to remain startable
+        # and movable while the directory is unavailable.
+        self.check_vm_feature_flags()
 
     def _ensure_running_vm(self, agent_likely_ready: bool = True):
         """Ensure all parameteres of a running VM are in proper state.
@@ -1650,7 +1670,11 @@ class Agent:
         # they were taken away. This has to happen before `ensure()` to guard
         # the lock transition phase subsumed there.
         self.ceph.lock()
+        # Running VMs (e.g. after an upgrade of fc.qemu or after inmigrating
+        # from an older host) switch to new flags online.
+        self.activate_vm_feature_flags()
         self.ceph.ensure()
+        self.sync_vm_feature_flags()
         if agent_likely_ready:
             # This requires guest agent interaction and we should only perform
             # this when we haven't recently (cold) booted the machine to

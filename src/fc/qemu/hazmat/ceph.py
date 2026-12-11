@@ -15,6 +15,7 @@ from structlog import BoundLogger
 
 import fc.qemu.directory
 from fc.qemu.config import LinkType
+from fc.qemu.flags import FeatureFlagSet, VMFeatureFlags
 from fc.qemu.hazmat import libceph
 from fc.qemu.typing import (
     EncDict,
@@ -258,6 +259,26 @@ class VolumeSpecification(ABC):
     def ensure_features(self, *, online: bool) -> None:
         assert self.volume
         for feature, allowed_online in self.expected_features:
+            if feature == "exclusive-lock":
+                # A volume with `exclusive-lock` ties the VM to hosts
+                # supporting LOCK_V2: this is the point of no return of the
+                # LOCK_V2 transition.
+                if feature in self.volume.features:
+                    # Backfill the flag for VMs that have been switched
+                    # before we started to record flags.
+                    self.ceph.vm_flags.add(VMFeatureFlags.LOCK_V2.value)
+                elif (
+                    VMFeatureFlags.LOCK_V2.value
+                    not in self.ceph.vm_flags.load()
+                ):
+                    # Not activated (yet), see `Agent.activate_vm_feature_flags`.
+                    # Keep the legacy rbd lock protocol. All other expected
+                    # features depend on `exclusive-lock`.
+                    self.log.debug(
+                        "skip-rbd-features",
+                        reason="lockv2 not activated",
+                    )
+                    return
             if online and not allowed_online:
                 continue
             if feature in self.volume.features:
@@ -717,6 +738,10 @@ class VMLockManager:
         self.rados = ceph.rados
         self.log = ceph.log
 
+    def ensure_object(self):
+        """Ensure the sidecar object exists. Gratuitous, idempotent."""
+        self._ensure_lock_object()
+
     def _ensure_lock_object(self):
         if self._lock_created:
             return
@@ -806,6 +831,66 @@ class VMLockManager:
         return lockers[0]
 
 
+class VMFeatureFlagStore:
+    """The feature flags a VM requires, see `fc.qemu.flags`.
+
+    Stored as an xattr on the VM's sidecar rados object: this is shared
+    between all hosts of a cluster, travels with the VM and does not depend
+    on the directory being available.
+
+    The flags are kept as plain strings so that flags written by newer
+    fc.qemu versions are visible to (and refused by) older ones.
+    """
+
+    XATTR = "fc.qemu.vm_feature_flags"
+
+    _cache: frozenset[str] | None = None
+
+    def __init__(self, vm_lock: VMLockManager) -> None:
+        self.vm_lock = vm_lock
+        self.rados = vm_lock.rados
+        self.log = vm_lock.log
+
+    def load(self) -> frozenset[str]:
+        if self._cache is not None:
+            return self._cache
+        raw = self.rados.getxattr(
+            self.vm_lock.pool,
+            self.vm_lock.vm_name,
+            self.XATTR,
+            namespace=self.vm_lock.NAMESPACE,
+        )
+        flags: frozenset[str] = frozenset()
+        if raw:
+            # Raises on invalid data, which fails closed: we can't tell what
+            # this VM requires.
+            flags = FeatureFlagSet.model_validate_json(raw).root
+        self._cache = flags
+        return flags
+
+    def add(self, *new: str) -> frozenset[str]:
+        """Record additional flags. Flags are never removed here."""
+        current = self.load()
+        flags = current | frozenset(new)
+        if flags == current:
+            return current
+        self.log.info(
+            "record-vm-feature-flags",
+            flags=sorted(flags),
+            added=sorted(flags - current),
+        )
+        self.vm_lock.ensure_object()
+        self.rados.setxattr(
+            self.vm_lock.pool,
+            self.vm_lock.vm_name,
+            self.XATTR,
+            json.dumps(sorted(flags)),
+            namespace=self.vm_lock.NAMESPACE,
+        )
+        self._cache = flags
+        return flags
+
+
 class Ceph:
     # Attributes on this class can be overriden in a controlled fashion
     # from the sysconfig module. See __init__(). The defaults are here to
@@ -836,6 +921,7 @@ class Ceph:
     # rados locks are the way forward, we always ensure them irrespectively of
     # the specific VM already using them
     vm_lock: VMLockManager
+    vm_flags: VMFeatureFlagStore
 
     # Volumes and ioctxs are attached lazily: they are opened on first access
     # of `volumes`, `ioctxs` or `opened_volumes`. This keeps `ensure` for VMs
@@ -878,6 +964,7 @@ class Ceph:
             log=self.log,
         )
         self.vm_lock = VMLockManager(self)
+        self.vm_flags = VMFeatureFlagStore(self.vm_lock)
         RootSpec(self)
         SwapSpec(self)
         TmpSpec(self)

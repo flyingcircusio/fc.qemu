@@ -142,14 +142,21 @@ class Rados:
             result = json.loads(result)
         return result
 
-    def rados_(self, *args: str, use_json: bool = True) -> Any:
+    def rados_(
+        self,
+        *args: str,
+        use_json: bool = True,
+        merge_stderr: bool | None = None,
+    ) -> Any:
         shargs = shlex.join(args)
         format_arg = "--format json" if use_json else ""
+        if merge_stderr is None:
+            merge_stderr = not use_json
         result = util.cmd(
             f"rados -c {self.conffile} --name {self.name} {format_arg} {shargs}",
             log=self.log,
             log_error_verbose=False,
-            merge_stderr=not use_json,
+            merge_stderr=merge_stderr,
         )
         if use_json:
             result = json.loads(result)
@@ -249,6 +256,43 @@ class Rados:
             "-p", pool, "-N", namespace, "lock", "info", obj_name, lock_name
         )
         return RadosLockInfo.model_validate(data)
+
+    def getxattr(
+        self,
+        pool: str,
+        obj_name: str,
+        attr: str,
+        namespace: str = "",
+    ) -> str | None:
+        """Return the value of an object's xattr, or None if the attribute
+        (or the object) does not exist."""
+        try:
+            # Keep stderr out of the value.
+            return self.rados_(
+                "-p", pool, "-N", namespace, "getxattr", obj_name, attr,
+                use_json=False, merge_stderr=False,
+            )  # fmt: skip
+        except subprocess.CalledProcessError as e:
+            output = e.output.strip()
+            if (
+                ": (61) No data available" in output
+                or ": (2) No such file or directory" in output
+            ):
+                return None
+            raise
+
+    def setxattr(
+        self,
+        pool: str,
+        obj_name: str,
+        attr: str,
+        value: str,
+        namespace: str = "",
+    ) -> None:
+        self.rados_(
+            "-p", pool, "-N", namespace, "setxattr", obj_name, attr, value,
+            use_json=False,
+        )  # fmt: skip
 
 
 class Ioctx:

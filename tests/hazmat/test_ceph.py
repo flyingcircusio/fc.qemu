@@ -3,8 +3,10 @@ from unittest.mock import Mock, patch
 
 import pytest
 import yaml
+from pydantic import ValidationError
 
 from fc.qemu.hazmat import libceph
+from fc.qemu.hazmat.ceph import VMFeatureFlagStore
 from fc.qemu.hazmat.libceph import Image as RealImage
 from fc.qemu.hazmat.volume import Volume
 from fc.qemu.timeout import TimeOut
@@ -64,6 +66,8 @@ def ceph_with_volumes(ceph_inst):
     Mirrors what `Ceph.start()` does before it sizes and starts the volumes,
     minus the filesystem work.
     """
+    # LOCK_V2 activation is the agent's job, see `activate_vm_feature_flags`.
+    ceph_inst.vm_flags.add("lockv2")
     for spec in ceph_inst.specs.values():
         spec.ensure_presence()
         spec.ensure_features(online=False)
@@ -79,6 +83,7 @@ def ceph_with_volumes(ceph_inst):
 @pytest.fixture
 def ceph_with_volumes_ci(ceph_inst_cloudinit_enc):
     ceph_inst = ceph_inst_cloudinit_enc
+    ceph_inst.vm_flags.add("lockv2")
     for spec in ceph_inst.specs.values():
         spec.ensure_presence()
         spec.ensure_features(online=False)
@@ -159,7 +164,10 @@ def upgrade_features(ceph, *, online=True):
 
     Driven per spec rather than through `Ceph.ensure()`, which also chases the
     root pool migration and would shell out to a real `rbd status`.
+
+    Activates LOCK_V2 first, as the agent does before `Ceph.ensure()`.
     """
+    ceph.vm_flags.add("lockv2")
     for spec in ceph.specs.values():
         spec.ensure_features(online=online)
 
@@ -212,6 +220,7 @@ def test_online_upgrade_announces_what_it_changes(legacy_images):
     assert (
         get_log()
         == """\
+record-vm-feature-flags added=['lockv2'] flags=['lockv2'] machine=simplevm subsystem=ceph
 enable-rbd-feature feature=exclusive-lock machine=simplevm subsystem=ceph volume=rbd.hdd/simplevm.root
 unlock machine=simplevm subsystem=ceph volume=rbd.hdd/simplevm.root
 enable-rbd-feature feature=object-map machine=simplevm subsystem=ceph volume=rbd.hdd/simplevm.root
@@ -609,6 +618,7 @@ def test_features_are_only_enabled_once(ceph_inst):
     """`rbd feature enable` fails with (22) if the feature is already on, so
     the pre-check in `Image.ensure_feature` is load-bearing rather than
     cosmetic."""
+    ceph_inst.vm_flags.add("lockv2")
     for spec in ceph_inst.specs.values():
         spec.ensure_presence()
         spec.ensure_features(online=False)
@@ -711,6 +721,7 @@ def test_enabling_object_map_invalidates_it(ceph_inst):
     unbuilt until someone rebuilds it. Read through `info` so this says the
     same thing against a real cluster.
     """
+    ceph_inst.vm_flags.add("lockv2")
     spec = ceph_inst.specs["root"]
     spec.ensure_presence()
     assert OBJECT_MAP_INVALID not in spec.volume.rbdimage.info.flags
@@ -943,6 +954,9 @@ def test_rbd_pool_migration(ceph_inst, patterns) -> None:
     assert ceph_inst.specs["tmp"].exists_in_pool() == "rbd.ssd"
     assert ceph_inst.specs["cidata"].exists_in_pool() == "rbd.ssd"
 
+    # LOCK_V2 activation is the agent's job, see `activate_vm_feature_flags`.
+    ceph_inst.vm_flags.add("lockv2")
+    get_log()
     ceph_inst.start()
     ceph_inst.status()
 
@@ -1147,3 +1161,112 @@ rbd-status locker=host1 machine=simplevm present=True subsystem=ceph volume=rbd.
     )
 
     assert get_log() == commit_ensure
+
+
+########################################################
+# the VM's required feature flags on the sidecar object
+
+
+def test_vm_flags_are_empty_initially(ceph_inst):
+    assert ceph_inst.vm_flags.load() == frozenset()
+
+
+def test_vm_flags_roundtrip(ceph_inst):
+    ceph_inst.vm_flags.add("lockv2")
+    ceph_inst.vm_flags.add("frobnicate")
+    assert ceph_inst.vm_flags.load() == {"lockv2", "frobnicate"}
+
+    # A different host (or invocation) sees the same flags.
+    fresh = VMFeatureFlagStore(ceph_inst.vm_lock)
+    assert fresh.load() == {"lockv2", "frobnicate"}
+    assert get_log().endswith(
+        "record-vm-feature-flags added=['frobnicate'] "
+        "flags=['frobnicate', 'lockv2'] machine=simplevm subsystem=ceph"
+    )
+
+
+def test_vm_flags_are_only_written_on_change(ceph_inst):
+    ceph_inst.vm_flags.add("lockv2")
+    get_log()
+    ceph_inst.vm_flags.add("lockv2")
+    assert get_log() == ""
+
+
+def test_invalid_vm_flags_fail_closed(ceph_inst):
+    lock = ceph_inst.vm_lock
+    lock.ensure_object()
+    ceph_inst.rados.setxattr(
+        lock.pool,
+        lock.vm_name,
+        VMFeatureFlagStore.XATTR,
+        '{"something": "unexpected"}',
+        namespace=lock.NAMESPACE,
+    )
+    with pytest.raises(ValidationError):
+        ceph_inst.vm_flags.load()
+
+
+@pytest.mark.parametrize("online", [True, False])
+def test_features_are_not_enabled_without_lockv2(ceph_inst, online):
+    """Enabling `exclusive-lock` is the point of no return of the LOCK_V2
+    transition. It must only happen once LOCK_V2 has been activated, which
+    requires the directory to know that the VM depends on it."""
+    spec = ceph_inst.specs["root"]
+    spec.ensure_presence()
+    get_log()
+
+    spec.ensure_features(online=online)
+
+    assert spec.volume.features == {"layering"}
+    assert ceph_inst.vm_flags.load() == frozenset()
+    assert get_log() == (
+        "skip-rbd-features machine=simplevm reason=lockv2 not activated "
+        "subsystem=ceph volume=rbd.hdd/simplevm.root"
+    )
+
+
+def test_features_are_enabled_once_lockv2_is_activated(ceph_inst):
+    ceph_inst.vm_flags.add("lockv2")
+    spec = ceph_inst.specs["root"]
+    spec.ensure_presence()
+    spec.ensure_features(online=False)
+    assert "exclusive-lock" in spec.volume.features
+
+
+def test_lockv2_is_backfilled_for_switched_volumes(ceph_inst):
+    """VMs that got `exclusive-lock` before flags were recorded in Ceph."""
+    spec = ceph_inst.specs["root"]
+    spec.ensure_presence()
+    spec.volume.rbdimage.ensure_feature("exclusive-lock")
+    assert ceph_inst.vm_flags.load() == frozenset()
+
+    spec.ensure_features(online=True)
+
+    assert VMFeatureFlagStore(ceph_inst.vm_lock).load() == {"lockv2"}
+
+
+def test_cidata_does_not_record_lockv2(ceph_inst):
+    spec = ceph_inst.specs["cidata"]
+    spec.ensure_presence()
+    spec.ensure_features(online=False)
+    assert ceph_inst.vm_flags.load() == frozenset()
+
+
+@pytest.mark.live
+def test_vm_flags_against_real_rados(ceph_inst):
+    """`VMFeatureFlagStore` against the real `rados` CLI: missing attributes
+    and objects have to read as "no flags", not as errors."""
+    lock = ceph_inst.vm_lock
+    rados = ceph_inst.rados
+    assert (
+        rados.getxattr(
+            lock.pool, "does-not-exist", "foo", namespace=lock.NAMESPACE
+        )
+        is None
+    )
+    assert ceph_inst.vm_flags.load() == frozenset()
+
+    ceph_inst.vm_flags.add("lockv2", "frobnicate")
+
+    fresh = VMFeatureFlagStore(lock)
+    assert fresh.load() == {"lockv2", "frobnicate"}
