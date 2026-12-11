@@ -428,6 +428,37 @@ release-feature-flag-cache-lock path=...run/qemu.host.flags result=released
     assert patterns.just_cache_access == get_log()
 
 
+def test_vm_reports_feature_flags_missing_from_enc(
+    simplevm_cfg, directory_mock
+):
+    a = Agent(simplevm_cfg)
+    a.enc["parameters"].pop("vm_feature_flags", None)
+    a._update_from_enc()
+    get_log()
+
+    a.report_vm_feature_flags()
+
+    assert directory_mock.report_vm_feature_flags.call_args_list == [
+        call(a.name, ["lockv2"])
+    ]
+    assert "vm-feature-flags flags=['lockv2']" in get_log()
+
+
+def test_vm_does_not_report_feature_flags_already_in_enc(
+    simplevm_cfg, directory_mock
+):
+    a = Agent(simplevm_cfg)
+    a.enc["parameters"]["vm_feature_flags"] = ["lockv2"]
+    a._update_from_enc()
+    get_log()
+
+    a.report_vm_feature_flags()
+
+    # No RPC at all, not just no flag report.
+    assert not directory_mock.method_calls
+    assert "vm-feature-flags" not in get_log()
+
+
 def test_host_feature_flag_cache_serialises_concurrent_access():
     """The cache file is used as a lock for itself to prevent concurrent I/O."""
     cache = HostFeatureFlagCache(Agent.prefix, NULL_LOGGER)

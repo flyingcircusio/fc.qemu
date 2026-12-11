@@ -620,9 +620,12 @@ class Agent:
         cache.save(supported)
 
     def report_vm_feature_flags(self) -> None:
-        d: ServerProxy = directory.connect()
+        """Reports the flags this VM relies on to the directory.
 
-        flags: list[str] = [
+        Only calls out to the directory if the ENC does not list all of
+        those flags yet, i.e. they have not been reported before.
+        """
+        flags: set[str] = {
             # We implicitly migrate to the new locking style and decided to
             # optimistically report that a VM now relies on a host having
             # v2 - even if the actual migration may not have happened yet.
@@ -630,9 +633,17 @@ class Agent:
             # (yet).
             # `.value`: xmlrpc cannot marshal str subclasses.
             VMFeatureFlags.LOCK_V2.value,
-        ]
-        self.log.info("vm-feature-flags", flags=flags)
-        d.report_vm_feature_flags(self.name, flags)
+        }
+        if flags <= self.cfg_obj.vm_feature_flags:
+            # This encodes an ever-forward-progressing model.
+            # Flags only get added, not removed. Questionable
+            # but fine for now.
+            return
+        # Sorted for a stable order in logs and directory calls.
+        sorted_flags = sorted(flags)
+        self.log.info("vm-feature-flags", flags=sorted_flags)
+        d: ServerProxy = directory.connect()
+        d.report_vm_feature_flags(self.name, sorted_flags)
 
     @classmethod
     def report_host_to_directory(cls):

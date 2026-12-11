@@ -4,7 +4,7 @@ from ipaddress import IPv4Address
 from pathlib import Path
 from typing import Any, cast
 
-from pydantic import BaseModel, field_validator, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from pydantic.networks import IPvAnyAddress, IPvAnyNetwork
 
 from fc.qemu.typing import InterfaceDict
@@ -21,6 +21,10 @@ class Config(BaseModel):
     # VM-specific config
     id: int
     interfaces: dict[str, "Interface"]
+    # Flags the directory already knows this VM relies on. Plain strings
+    # (not `VMFeatureFlags`) so that flags unknown to this fc.qemu version
+    # do not fail validation.
+    vm_feature_flags: set[str] = Field(default_factory=set)
 
     @model_validator(mode="before")
     @classmethod
