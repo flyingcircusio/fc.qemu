@@ -764,7 +764,7 @@ class Agent:
         except subprocess.TimeoutExpired:
             # We cannot know whether the lock has succeeded despite the
             # timeout, so attempt an unlock again.
-            log.debug(
+            log.error(
                 "acquire-maintenance-lock",
                 result="timeout",
                 lock_info=cls._get_maintenance_lock_info(),
@@ -776,7 +776,7 @@ class Agent:
             libceph.ImageBusy,  # lock contention
             subprocess.CalledProcessError,  # something else in the volume handling
         ):
-            log.debug(
+            log.info(
                 "acquire-maintenance-lock",
                 result="already locked",
                 lock_info=cls._get_maintenance_lock_info(),
